@@ -7,7 +7,7 @@ delegates the expert GEMMs to a backend with the interface
 
 `DenseExperts` (all experts resident on GPU) is the reference/testable backend.  The offload
 backend `nanovllm.engine.expert_offload.OffloadedExperts` has the SAME signature and drops in
-unchanged -- that is where expert streaming (ExpertStore / GpuExpertCache) lives.
+unchanged -- that is where expert streaming (ExpertStore / ExpertCacheManager) lives.
 """
 import torch
 from torch import nn

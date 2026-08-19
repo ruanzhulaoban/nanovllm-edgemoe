@@ -23,13 +23,14 @@ from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.qwen3_moe_loader import load_qwen3_moe
 from nanovllm.layers.sampler import Sampler
-from nanovllm.utils.context import set_context, reset_context
+from nanovllm.utils.context import set_context, reset_context, get_context
 
 
 class _Cfg:
     """Minimal config for vanilla Scheduler (mirrors the fields it reads on nanovllm.config.Config)."""
 
-    def __init__(self, max_num_seqs, max_num_batched_tokens, block_size, num_kvcache_blocks, eos):
+    def __init__(self, max_num_seqs: int, max_num_batched_tokens: int, block_size: int,
+                 num_kvcache_blocks: int, eos: int) -> None:
         self.max_num_seqs = max_num_seqs
         self.max_num_batched_tokens = max_num_batched_tokens
         self.kvcache_block_size = block_size
@@ -40,82 +41,100 @@ class _Cfg:
 class OffloadHarness:
     """Loads Qwen3-MoE with expert offload and drives batches through vanilla scheduling."""
 
-    def __init__(self, model_path, *, gpu_cache_experts=32, gpu_memory_utilization=0.9,
-                 kv_mem_gib=None, block_size=256, max_num_seqs=512, max_num_batched_tokens=32768,
-                 cpu_mem_limit_gib=None, disk_latency_ms=0.0, device="cuda", dtype=torch.bfloat16):
+    def __init__(self, model_path: str, *, gpu_cache_experts: int = 32, num_slots: int | None = None,
+                 topk_per_layer: int | None = None, quant: str | None = None,
+                 gpu_memory_utilization: float = 0.9, kv_mem_gib: float | None = None,
+                 block_size: int = 256, max_num_seqs: int = 512, max_num_batched_tokens: int = 32768,
+                 cpu_mem_limit_gib: float | None = None, disk_latency_ms: float = 0.0,
+                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> None:
+        """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
+        (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
+        num_slots // L."""
         self.device = device
         self.block_size = block_size
         self.model, self.runtime, self.store, self.cache = load_qwen3_moe(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
+            num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
             cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms)
         self.model.eval()
         self.cfg = self.model.cfg
         self.dtype = dtype
         self.sampler = Sampler()
+        self.num_slots = self.cache.num_slots            # flat expert pool size (the cap↔KV knob)
 
         num_blocks = self._num_kv_blocks(gpu_memory_utilization, kv_mem_gib)
         self._alloc_kv_cache(num_blocks)
         self.num_kvcache_blocks = num_blocks
+        # Empty-pool KV capacity, backed out from this one measured (num_slots, KV_blocks) point (DERIVED,
+        # not hardcoded): kv_total = KV_blocks + blocks_per_expert · num_slots.  The controller uses it
+        # with cost_model.kv_blocks_from to price any candidate num_slots on THIS device.
+        self.blocks_per_expert = self.store.bytes_per_expert() / self._kv_block_bytes()
+        self.kv_total_blocks = num_blocks + self.blocks_per_expert * self.num_slots
         Sequence.block_size = block_size
         # vanilla Scheduler builds its own BlockManager from config.num_kvcache_blocks
         self.scheduler = Scheduler(
             _Cfg(max_num_seqs, max_num_batched_tokens, block_size, num_blocks, eos=-1))
-        print(f"[harness] cap={gpu_cache_experts} experts/layer, KV pool={num_blocks} blocks "
-              f"({num_blocks * self._kv_block_bytes() / (1 << 30):.1f} GiB)", flush=True)
+        print(f"[harness] expert pool={self.num_slots} slots (decode top-{self.cache.topk_per_layer}"
+              f"/layer), KV pool={num_blocks} blocks "
+              f"({num_blocks * self._kv_block_bytes() / (1 << 30):.1f} GiB); "
+              f"kv_total(empty pool)≈{self.kv_total_blocks:.0f} blocks", flush=True)
 
     # -- KV cache sizing + allocation --------------------------------------
-    def _kv_block_bytes(self):
-        c = self.cfg
-        return (2 * c["num_hidden_layers"] * self.block_size
-                * c["num_key_value_heads"] * c["head_dim"] * self.dtype.itemsize)
+    def _kv_block_bytes(self) -> int:
+        config = self.cfg
+        return (2 * config["num_hidden_layers"] * self.block_size
+                * config["num_key_value_heads"] * config["head_dim"] * self.dtype.itemsize)
 
-    def _num_kv_blocks(self, gpu_mem_util, kv_mem_gib):
+    def _num_kv_blocks(self, gpu_mem_util: float, kv_mem_gib: float | None) -> int:
         """KV block count: from an explicit kv_mem_gib, else from whatever HBM is left after weights
         and the expert cache (measured live, exactly like nano-vllm's ModelRunner)."""
         block_bytes = self._kv_block_bytes()
         if kv_mem_gib is not None:
             return max(1, int(kv_mem_gib * (1 << 30)) // block_bytes)
-        free, total = torch.cuda.mem_get_info()
-        used = total - free                       # weights + expert cache already resident
-        budget = int(total * gpu_mem_util) - used
-        assert budget > 0, "no HBM left for KV; lower gpu_cache_experts or gpu_memory_utilization"
-        return budget // block_bytes
+        free_bytes, total_bytes = torch.cuda.mem_get_info()
+        used_bytes = total_bytes - free_bytes     # weights + expert cache already resident
+        kv_budget_bytes = int(total_bytes * gpu_mem_util) - used_bytes
+        assert kv_budget_bytes > 0, "no HBM left for KV; lower gpu_cache_experts or gpu_memory_utilization"
+        return kv_budget_bytes // block_bytes
 
-    def _alloc_kv_cache(self, num_blocks):
-        c = self.cfg
-        self.kv_cache = torch.empty(2, c["num_hidden_layers"], num_blocks, self.block_size,
-                                    c["num_key_value_heads"], c["head_dim"],
+    def _alloc_kv_cache(self, num_blocks: int) -> None:
+        config = self.cfg
+        self.kv_cache = torch.empty(2, config["num_hidden_layers"], num_blocks, self.block_size,
+                                    config["num_key_value_heads"], config["head_dim"],
                                     dtype=self.dtype, device=self.device)
         layer_id = 0
-        for m in self.model.modules():
-            if hasattr(m, "k_cache") and hasattr(m, "v_cache"):
-                m.k_cache = self.kv_cache[0, layer_id]
-                m.v_cache = self.kv_cache[1, layer_id]
+        for module in self.model.modules():
+            if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
+                module.k_cache = self.kv_cache[0, layer_id]
+                module.v_cache = self.kv_cache[1, layer_id]
                 layer_id += 1
-        assert layer_id == c["num_hidden_layers"], f"wired {layer_id} kv layers, expected {c['num_hidden_layers']}"
+        assert layer_id == config["num_hidden_layers"], \
+            f"wired {layer_id} kv layers, expected {config['num_hidden_layers']}"
 
     # -- per-step tensor prep (mirrors ModelRunner.prepare_{prefill,decode}) ---
-    def _prepare_prefill(self, seqs):
+    def _prepare_prefill(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
         input_ids, positions = [], []
-        cu_q, cu_k = [0], [0]
-        max_q = max_k = 0
+        cu_seqlens_q, cu_seqlens_k = [0], [0]
+        max_seqlen_q = max_seqlen_k = 0
         slot_mapping = []
         for seq in seqs:
-            n = seq.num_scheduled_tokens
-            input_ids.extend(seq[seq.num_cached_tokens:seq.num_cached_tokens + n])
-            positions.extend(range(seq.num_cached_tokens, seq.num_cached_tokens + n))
-            cu_q.append(cu_q[-1] + n)
-            cu_k.append(cu_k[-1] + seq.num_cached_tokens + n)
-            max_q, max_k = max(max_q, n), max(max_k, seq.num_cached_tokens + n)
-            for i in range(seq.num_cached_tokens, seq.num_cached_tokens + n):
-                slot_mapping.append(seq.block_table[i // self.block_size] * self.block_size
-                                    + i % self.block_size)
+            num_new_tokens = seq.num_scheduled_tokens
+            input_ids.extend(seq[seq.num_cached_tokens:seq.num_cached_tokens + num_new_tokens])
+            positions.extend(range(seq.num_cached_tokens, seq.num_cached_tokens + num_new_tokens))
+            cu_seqlens_q.append(cu_seqlens_q[-1] + num_new_tokens)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + seq.num_cached_tokens + num_new_tokens)
+            max_seqlen_q = max(max_seqlen_q, num_new_tokens)
+            max_seqlen_k = max(max_seqlen_k, seq.num_cached_tokens + num_new_tokens)
+            for pos in range(seq.num_cached_tokens, seq.num_cached_tokens + num_new_tokens):
+                slot_mapping.append(seq.block_table[pos // self.block_size] * self.block_size
+                                    + pos % self.block_size)
         set_context(True,
-                    self._cuda(cu_q, torch.int32), self._cuda(cu_k, torch.int32), max_q, max_k,
+                    self._cuda(cu_seqlens_q, torch.int32), self._cuda(cu_seqlens_k, torch.int32),
+                    max_seqlen_q, max_seqlen_k,
                     self._cuda(slot_mapping, torch.int32), None, None)
         return self._cuda(input_ids, torch.int64), self._cuda(positions, torch.int64)
 
-    def _prepare_decode(self, seqs):
+    def _prepare_decode(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
         input_ids, positions, slot_mapping, context_lens = [], [], [], []
         for seq in seqs:
             input_ids.append(seq.last_token)
@@ -127,44 +146,75 @@ class OffloadHarness:
                     context_lens=self._cuda(context_lens, torch.int32), block_tables=block_tables)
         return self._cuda(input_ids, torch.int64), self._cuda(positions, torch.int64)
 
-    def _block_tables(self, seqs):
+    def _block_tables(self, seqs: "list[Sequence]") -> "torch.Tensor":
         max_len = max(len(seq.block_table) for seq in seqs)
         rows = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
         return self._cuda(rows, torch.int32)
 
-    def _cuda(self, data, dtype):
+    def _cuda(self, data, dtype: torch.dtype) -> "torch.Tensor":
         return torch.tensor(data, dtype=dtype, pin_memory=True).to(self.device, non_blocking=True)
 
     # -- one engine step ---------------------------------------------------
     @torch.inference_mode()
-    def _step(self):
+    def _step(self) -> "tuple[list[Sequence], bool, int]":
         seqs, is_prefill = self.scheduler.schedule()
+        num_tokens = sum(s.num_scheduled_tokens for s in seqs)   # before postprocess resets it to 0
         input_ids, positions = (self._prepare_prefill(seqs) if is_prefill
                                 else self._prepare_decode(seqs))
-        logits = self.model.compute_logits(self.model(input_ids, positions))
+        if getattr(self, "_time_model", False):      # diagnostic: GPU-time the whole model forward
+            start_event = torch.cuda.Event(enable_timing=True); start_event.record()
+            hidden = self.model(input_ids, positions)
+            end_event = torch.cuda.Event(enable_timing=True); end_event.record()
+            self._model_events = (start_event, end_event)
+        else:
+            hidden = self.model(input_ids, positions)
+        if is_prefill:
+            # only each sequence's LAST token yields its next token; slice so lm_head is
+            # [num_seqs, vocab] not [total_prefill_tokens, vocab] -- avoids a huge matmul/OOM AND
+            # correctly pairs one output token per sequence (cu_seqlens_q[i+1]-1 = seq i's last token).
+            hidden = hidden[get_context().cu_seqlens_q[1:] - 1]
+        logits = self.model.compute_logits(hidden)
         token_ids = logits.argmax(dim=-1).tolist()
         reset_context()
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        return seqs, is_prefill
+        return seqs, is_prefill, num_tokens
 
     # -- load sampling ------------------------------------------------------
-    def _sample_load(self, max_tokens):
+    def _sample_load(self, max_tokens: int) -> "tuple[float, float]":
         """Snapshot of KV-cache pressure right now:
           kv_util     = blocks currently in use / total blocks   (always <= 1)
           demand_util = blocks ALL live requests (running + waiting) would need if batched together
                         / total blocks, using each request's FULL prompt+gen budget (can exceed 1).
         The gap between the two is the backlog the scheduler is waving/queuing."""
-        bm = self.scheduler.block_manager
-        total = len(bm.blocks)
-        kv_util = len(bm.used_block_ids) / total
-        need = 0
+        block_manager = self.scheduler.block_manager
+        total_blocks = len(block_manager.blocks)
+        kv_util = len(block_manager.used_block_ids) / total_blocks
+        demand_blocks = 0
         for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
-            need += -(-(seq.num_prompt_tokens + max_tokens) // self.block_size)  # ceil(full budget)
-        return kv_util, need / total
+            demand_blocks += -(-(seq.num_prompt_tokens + max_tokens) // self.block_size)  # ceil(full budget)
+        return kv_util, demand_blocks / total_blocks
 
     # -- run a batch, return per-request timings + system throughput -------
-    def run_batch(self, prompts, max_tokens, measure_coverage=False, sample_interval=1.0,
-                  rate=None, seed=0):
+    def make_controller(self, ctx: int, gen: int, calib: str, **kwargs):
+        """Built-in: attach an online CapController to this harness (lazily imported so the engine has
+        no hard planner dependency).  Uses the harness's live cap (cache capacity) + KV pool size, so
+        any experiment can opt in with two lines: ctrl = h.make_controller(...); h.run_batch(..., controller=ctrl)."""
+        from nanovllm.planner import CapController
+        return CapController(calib, current_cap=self.cache.capacity, ctx_len=ctx, gen_len=gen,
+                             total_kv_blocks=self.num_kvcache_blocks, **kwargs)
+
+    def make_two_knob_controller(self, ctx: int, gen: int, calib: str, **kwargs):
+        """Built-in: attach the num_slots + window_layers TwoKnobController, wired to this harness's
+        real flat-pool size and DERIVED empty-pool KV capacity (portable across GPUs)."""
+        from nanovllm.planner import TwoKnobController
+        return TwoKnobController(calib, current_num_slots=self.num_slots,
+                                 kv_total_blocks=self.kv_total_blocks,
+                                 ctx_len=ctx, gen_len=gen, **kwargs)
+
+    def run_batch(self, prompts: "list[list[int]]", max_tokens: int, measure_coverage: bool = False,
+                  sample_interval: float = 1.0, rate: float | None = None, seed: int = 0,
+                  step_log: bool = False, rate_schedule: "list[tuple[float, float]] | None" = None,
+                  on_step=None, controller=None) -> dict:
         """Submit prompts and drive to completion, returning timings + a load timeseries.
 
         `rate` (requests/s) makes arrivals a Poisson process (exponential inter-arrival times); a
@@ -172,46 +222,68 @@ class OffloadHarness:
         (demand vs KV utilization) rises and falls like a real online serving stream.  rate=None
         keeps the offline burst mode (all requests at t=0).  TTFT is measured from each request's
         OWN arrival time.  Phase throughput is system-level (decode tokens / decode-step wall time).
+
+        `rate_schedule` = sorted [(t_break_s, rate), ...] drives a NON-homogeneous Poisson stream (the
+        rate active at each arrival time), so load fluctuates within one run (for the online controller).
+        `on_step(step_row, t_rel)` is called after every engine step with the live telemetry row (the
+        controller's input); it fires regardless of step_log.
         """
         import random
         from nanovllm.sampling_params import SamplingParams
         params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
         first_tok, finish, submit, completions = {}, {}, {}, {}
+        prefill_start = {}                              # seq -> time it FIRST entered a prefill step
         self.cache.swap_ins = 0
         self.store.reset_stats()
-        cov = self.runtime.coverage = [] if measure_coverage else None
+        coverage = self.runtime.coverage = [] if measure_coverage else None
         prefill_s = decode_s = 0.0
         decode_tokens = 0
         load = {"t": [], "kv_util": [], "demand_util": []}   # load timeseries (sampled by wall time)
+        steps = [] if step_log else None                     # per-step trace for cost-model fitting
+        self.runtime.needed_total = 0
+        self.runtime.hit_total = 0
 
-        # arrival schedule (relative to t0): 0 for every request in burst mode, else Poisson.
+        # arrival schedule (relative to t0): burst (all 0), homogeneous Poisson (rate), or a
+        # piecewise-rate NON-homogeneous Poisson stream (rate_schedule) so load fluctuates in one run.
         rng = random.Random(seed)
         arrivals, clock = [], 0.0
+        def _rate_at(t: float) -> float:
+            active_rate = rate_schedule[0][1]
+            for break_time, scheduled_rate in rate_schedule:
+                if t >= break_time:
+                    active_rate = scheduled_rate
+            return active_rate
         for _ in prompts:
             arrivals.append(clock)
-            if rate:
+            if rate_schedule:
+                active_rate = _rate_at(clock)
+                clock += rng.expovariate(active_rate) if active_rate > 0 else 1e9
+            elif rate:
                 clock += rng.expovariate(rate)          # exponential inter-arrival (Poisson process)
         pending = list(zip(arrivals, prompts))          # (arrival_time, prompt) queue, in order
 
         torch.cuda.synchronize()
-        t0 = time.perf_counter()
+        start_time = time.perf_counter()
 
-        def admit_due(now):                             # add every request whose arrival has passed
-            while pending and pending[0][0] <= now - t0:
-                _, ids = pending.pop(0)
-                seq = Sequence(list(ids), params)
+        def admit_due(now: float) -> None:              # add every request whose arrival has passed
+            while pending and pending[0][0] <= now - start_time:
+                _, token_ids = pending.pop(0)
+                seq = Sequence(list(token_ids), params)
                 submit[seq.seq_id] = now
                 self.scheduler.add(seq)
 
-        admit_due(t0)                                   # t=0 arrivals (all of them in burst mode)
-        next_sample = t0
+        admit_due(start_time)                           # t=0 arrivals (all of them in burst mode)
+        next_sample = start_time
         while pending or not self.scheduler.is_finished():
             if pending and self.scheduler.is_finished():
-                time.sleep(max(0.0, pending[0][0] - (time.perf_counter() - t0)))  # idle until next arrival
+                time.sleep(max(0.0, pending[0][0] - (time.perf_counter() - start_time)))  # idle until next arrival
                 admit_due(time.perf_counter())
                 continue
+            swaps_before = self.cache.swap_ins
+            needed_before = self.runtime.needed_total
+            hits_before = self.runtime.hit_total
             t_step = time.perf_counter()
-            seqs, is_prefill = self._step()
+            seqs, is_prefill, num_tokens = self._step()
             torch.cuda.synchronize()
             now = time.perf_counter()
             if is_prefill:
@@ -219,23 +291,58 @@ class OffloadHarness:
             else:
                 decode_s += now - t_step
                 decode_tokens += len(seqs)             # one token per seq per decode step
+            if steps is not None or on_step is not None or controller is not None:
+                block_manager = self.scheduler.block_manager  # per-step telemetry row (trace + controller)
+                row = {
+                    "phase": "prefill" if is_prefill else "decode",
+                    "batch": len(seqs),                # concurrent seqs this step (= B for decode)
+                    "tokens": num_tokens,              # rows through the MoE this step (= W)
+                    "step_s": now - t_step,            # wall time for this step (post-sync)
+                    "swaps": self.cache.swap_ins - swaps_before,        # expert loads this step (PCIe)
+                    "needed": self.runtime.needed_total - needed_before,  # sum over layers of experts needed
+                    "hits": self.runtime.hit_total - hits_before,       # experts resident when needed (true hit)
+                    "kv_used": len(block_manager.used_block_ids),  # KV blocks in use right after the step
+                    "running": len(self.scheduler.running),
+                    "waiting": len(self.scheduler.waiting),
+                }
+                if steps is not None:
+                    steps.append(row)
+                if on_step is not None:
+                    on_step(row, now - start_time)     # user telemetry hook
+                if controller is not None:
+                    controller.observe(row, now - start_time)  # feed the built-in online controller
             for seq in seqs:
-                if not is_prefill and seq.seq_id not in first_tok:
+                if is_prefill and seq.seq_id not in prefill_start:
+                    prefill_start[seq.seq_id] = t_step   # admission → prefill start (TTFT decomposition)
+                # first token = when the request produces its first completion token — that is at
+                # PREFILL COMPLETION (the prefill step's postprocess appends it), NOT the first decode
+                # step (which is token #2).  Keying on num_completion_tokens fixes the +1-token TTFT
+                # bias AND captures max_tokens=1 / prefill-only requests that never reach a decode step.
+                if seq.seq_id not in first_tok and seq.num_completion_tokens >= 1:
                     first_tok[seq.seq_id] = now
+                    if controller is not None and hasattr(controller, "observe_request") \
+                            and seq.seq_id in prefill_start:
+                        controller.observe_request(prefill_start[seq.seq_id] - submit[seq.seq_id],
+                                                   now - prefill_start[seq.seq_id])
                 if seq.is_finished:
                     finish[seq.seq_id] = now
                     completions[seq.seq_id] = list(seq.completion_token_ids)
             admit_due(now)                             # bring in any newly-arrived requests
             if now >= next_sample:                     # sample load ~every sample_interval seconds
                 kv_util, demand_util = self._sample_load(max_tokens)
-                load["t"].append(now - t0)
+                load["t"].append(now - start_time)
                 load["kv_util"].append(kv_util)
                 load["demand_util"].append(demand_util)
                 next_sample = now + sample_interval
 
         self.runtime.coverage = None
-        ttft = {s: first_tok[s] - submit[s] for s in first_tok}
-        makespan = max(finish.values()) - t0 if finish else 0.0
+        ttft = {seq_id: first_tok[seq_id] - submit[seq_id] for seq_id in first_tok}
+        # TTFT decomposition: queue_delay (arrival→prefill start) + prefill_time (prefill start→first tok)
+        queue_delay = {seq_id: prefill_start[seq_id] - submit[seq_id]
+                       for seq_id in first_tok if seq_id in prefill_start}
+        prefill_time = {seq_id: first_tok[seq_id] - prefill_start[seq_id]
+                        for seq_id in first_tok if seq_id in prefill_start}
+        makespan = max(finish.values()) - start_time if finish else 0.0
         return {
             "ttft": ttft, "completions": completions,
             "prefill_s": prefill_s, "decode_s": decode_s,
@@ -244,6 +351,9 @@ class OffloadHarness:
             "swaps": self.cache.swap_ins, "disk_misses": self.store.disk_misses,
             "makespan": makespan,
             "num_blocks": self.num_kvcache_blocks,
-            "coverage": (sum(cov) / len(cov)) if cov else None,
+            "coverage": (sum(coverage) / len(coverage)) if coverage else None,
             "load": load,
+            "steps": steps,
+            "triggers": controller.triggers if controller is not None else None,   # cap-change 契机 points
+            "queue_delay": queue_delay, "prefill_time": prefill_time,  # TTFT decomposition (per request)
         }

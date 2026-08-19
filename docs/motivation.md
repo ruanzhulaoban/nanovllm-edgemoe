@@ -122,7 +122,63 @@ prefill-optimal cap=32 achieves only 86 tok/s, 62% of its own optimum. This is t
 everything below: since a batch runs both phases, no single static cap is optimal for both.
 `scripts/bench_phase_iso.py` reproduces it.
 
+### How each phase's optimum moves with load
+
+We repeated the isolation across request counts N (underloaded → overloaded). This exposes a
+second, sharper contrast: **the prefill optimum barely moves, but the decode optimum slides toward
+small cap as load rises.**
+
+prefill-only — `prefill_tp` (tok/s); best cap per N:
+
+| N | c4 | c8 | c12 | c16 | c20 | c24 | c28 | c32 | best |
+|---|---|---|---|---|---|---|---|---|---|
+| 16 | 1859 | 1875 | 1925 | 1956 | 1940 | 2024 | 2071 | 2096 | **32** |
+| 32 | 1871 | 1906 | 1882 | 1999 | 1963 | 2070 | 2090 | 2144 | **32** |
+| 48 | 1883 | 1867 | 1960 | 1997 | 2021 | 2102 | 2118 | 2179 | **32** |
+| 64 | 1822 | 1922 | 1964 | 1941 | 2025 | 2073 | 2129 | 2088 | **28** |
+
+decode-only — `DEC_tp` (tok/s); best cap per N:
+
+| N | c4 | c8 | c12 | c16 | c20 | c24 | c28 | c32 | best |
+|---|---|---|---|---|---|---|---|---|---|
+| 32 | 57 | 59 | 68 | 65 | 68 | 76 | 66 | 79 | **32** |
+| 64 | 86 | 86 | 84 | 93 | 104 | 98 | 92 | 85 | **20** |
+| 96 | 112 | 119 | 119 | 127 | 105 | 107 | 94 | 84 | **16** |
+| 128 | 127 | 131 | 143 | 115 | 119 | 102 | 102 | 84 | **12** |
+
+- **prefill optimum ≈ 32 regardless of N** (best cap: 32, 32, 32, 28). With no decode, KV is never
+  the bottleneck, so more expert cache is always a small net win — the preference is load-independent.
+  The gap it opens is modest: best-vs-worst is only **1.13–1.17×**.
+- **decode optimum slides 32 → 20 → 16 → 12 as N grows.** Decode throughput is set by KV-driven
+  concurrency, so a heavier load needs a bigger KV pool (smaller cap). The gap is large and grows
+  with load: best-vs-worst is **1.37× at N=32 up to 1.69× at N=128.**
+
+**Cost of using the wrong phase's cap.** Because prefill wants ~32 and overloaded decode wants ~12:
+
+| forced cap | prefill loss (N=16–64) | decode loss (N=32 → 128) |
+|---|---|---|
+| cap = 32 (prefill's pick) | 0% | 0% → 19% → 34% → **41%** |
+| cap = 12 (decode's pick) | 8–12% | 0% |
+
+The penalty is **asymmetric**: pinning cap large costs decode up to **41%** under load (and it keeps
+growing with N), while pinning cap small costs prefill only 8–12% and does not worsen with load. A
+static cap therefore cannot avoid a large, load-dependent loss on the decode side — which is exactly
+what a load-aware controller should target.
+
 ---
+
+# In a real mixed workload
+
+The isolation above establishes the *cause* — prefill and decode want different caps, and the decode
+optimum moves with load. The next sweeps ask what this does to a **realistic mixed run**, where each
+request does both phases and requests arrive over time (Poisson, rate λ). Here we can no longer read
+off "the prefill trend" and "the decode trend" separately — every run has both phases interleaved,
+and DEC_tp/TTFT reflect the whole batch. What we *can* read cleanly is the **end-to-end optimum**
+(`E2E_tp = total generated tokens / makespan`), the number a scheduler would actually optimize, and
+how it moves as the arrival rate rises.
+
+Two workload shapes, so KV pressure differs (prefill_heavy has a large per-request KV footprint,
+decode_heavy a small one but a long decode phase):
 
 ## Results — prefill_heavy (ctx=4096, gen=64, N=64)
 
