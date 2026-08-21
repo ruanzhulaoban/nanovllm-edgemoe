@@ -41,8 +41,8 @@ def _steady_window(steps: list, lo: float = 0.3, hi: float = 0.8) -> dict:
 
 
 def worker(cap: int, rate: float, ctx: int, gen: int, N: int, expdir: str) -> None:
-    from nanovllm.engine.offload_harness import OffloadHarness
-    harness = OffloadHarness(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
+    from nanovllm.engine.offload_engine import OffloadEngine
+    harness = OffloadEngine(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
                        max_num_seqs=512, max_num_batched_tokens=4096)
     prompts = [make_prompt(ctx, seed=r) for r in range(N)]
     result = harness.run_batch(prompts, max_tokens=gen, rate=rate, step_log=True)

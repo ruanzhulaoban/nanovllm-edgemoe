@@ -327,6 +327,11 @@ class Prefetcher:
         self.num_layers = num_layers
         self.layer_popularity: dict[int, dict[int, int]] = {}   # layer -> {expert: cumulative tokens}
         self._prefetched_for: dict[int, set[int]] = {}          # layer -> experts we prefetched for it
+        # PHASE-SWITCH Part 1: per-layer decode hotness (top-k experts a layer routes to during decode),
+        # built from routing during decode steps / warmup and preserved across the prefill phase, so the
+        # prefill->decode boundary prefetch knows WHICH experts to prewarm (not random).
+        self._decode_hot: dict[int, list[int]] = {}   # layer -> top-cap decode experts (hotness)
+        self._boundary_pinned: list[int] = []         # slots pinned by boundary prewarm (unpinned at decode start)
         # metrics
         self.prefetched = 0                       # experts prefetched (speculative DMAs issued)
         self.prefetch_useful = 0                  # of those, how many the layer then actually needed
@@ -393,6 +398,36 @@ class Prefetcher:
         for layer_id in targets:
             self.prefetch(layer_id)
 
+    # -- PHASE-SWITCH Part 1: prefill->decode boundary prefetch -------------------------------------
+    # The decode-hotness table (`_decode_hot`) is built from routing during decode steps (incl. warmup);
+    # at the LAST prefill step's final `depth` layers, the (otherwise wasted) wrap-around streaming
+    # prefetch is redirected to pull the decode top-k INTO the freeing streaming slots, overlapping the
+    # decode-set warm with the last prefill layers' (heavy) compute -- so decode starts already warm.
+    def record_decode(self, layer_id: int, counts: "dict[int, int]", cap: int) -> None:
+        """Remember `layer_id`'s `cap` hottest decode experts (routing histogram) for later prewarming."""
+        hot = sorted(counts.items(), key=lambda kv: -kv[1])[:cap]
+        self._decode_hot[layer_id] = [expert_id for expert_id, _ in hot]
+
+    def boundary_prefetch_decode(self, start_layer: int, count: int) -> None:
+        """Admit + PIN the predicted top-k decode experts for layers [start_layer, start_layer+count) on
+        the swap stream (no sync -- overlaps the current prefill layer's compute; synced at step end).
+        PINNING is essential: the prefill step is still LAYER_STREAMING, so an unpinned prewarm would be
+        evicted (oldest-layer) by the next boundary admit / the last streaming layer.  release_boundary()
+        unpins them at decode start so ALL_LAYER_TOPK can manage them normally."""
+        end = min(start_layer + count, self.num_layers if self.num_layers is not None else start_layer + count)
+        for layer_id in range(start_layer, end):
+            for expert_id in self._decode_hot.get(layer_id, ()):
+                slot, _ = self.cache.admit(layer_id, expert_id)
+                self.cache.pin(slot)
+                self._boundary_pinned.append(slot)
+                self.prefetched += 1
+
+    def release_boundary(self) -> None:
+        """Unpin every boundary-prewarmed slot (called at the first decode step after the switch)."""
+        for slot in self._boundary_pinned:
+            self.cache.unpin(slot)
+        self._boundary_pinned.clear()
+
     def reset_stats(self) -> None:
         self.prefetched = self.prefetch_useful = self.prefetch_demand = 0
 
@@ -420,6 +455,12 @@ class MoERuntime:
         # eviction policy (prefill -> LAYER_STREAMING, decode -> ALL_LAYER_TOPK).  Default False keeps
         # a single ALL_LAYER_TOPK policy, reproducing the old per-layer cache byte-for-byte.
         self.phase_aware_policy: bool = False
+        # PHASE-SWITCH Part 1 knobs (default OFF -> unchanged). switch_p1: prefill->decode boundary
+        # prefetch (prewarm decode top-k in the last prefill layers). prefill_is_last: engine sets this
+        # each step to True when the scheduler signals the current prefill step is the last before decode.
+        # (Part 2 -- fewer/larger prefill waves -- lives on the Scheduler: scheduler.switch_p2.)
+        self.switch_p1: bool = False
+        self.prefill_is_last: bool = False
         # None -> per-expert loop (default).  int C / bucket-list -> capacity-capped grouped GEMM for
         # hit experts.  "auto" -> C adapts per layer to the token distribution (p90) AND only groups
         # when tokens/expert is small enough that the loop is launch-bound; above `grouped_max_capacity`
@@ -587,6 +628,10 @@ class OffloadedExperts(nn.Module):
             cache.set_policy_for_phase(is_prefill)
         prefetcher = self.runtime.prefetcher
         prefetch_on = bool(prefetcher is not None and prefetcher.enabled and is_prefill)
+        # PHASE-SWITCH Part 1: on EXCLUSIVE decode steps (is_prefill is False), record per-layer decode
+        # hotness so a later prefill->decode boundary can prewarm the right experts.  Recording is cheap
+        # (a dict write); gated on switch_p1 so the knob-off path is unchanged.
+        record_decode_on = bool(prefetcher is not None and self.runtime.switch_p1 and is_prefill is False)
 
         # routing histogram (one GPU->CPU sync) -> the experts this step needs
         top_k = top_k_index.shape[1]
@@ -664,6 +709,23 @@ class OffloadedExperts(nn.Module):
         # (DMA on the swap stream, no sync) so they overlap the next layer's attention/norm compute.
         if prefetch_on:
             prefetcher.record(layer, {expert_id: counts[expert_id] for expert_id in needed})
-            prefetcher.prefetch_ahead(layer)          # keep the pipeline `depth` layers ahead
+            # PHASE-SWITCH Part 1: at the LAST prefill step's final `depth` layers, the prefetch-ahead
+            # would wrap to layers 0..depth-1 (wasted, since prefill is ending).  Redirect it to prewarm
+            # the decode top-k for a chunk of layers instead -- overlapping THIS prefill layer's compute.
+            depth = prefetcher.depth
+            num_layers = prefetcher.num_layers or 0
+            if self.runtime.switch_p1 and self.runtime.prefill_is_last and layer >= num_layers - depth:
+                # prewarm only what fits BEYOND the streaming window (depth layers must stay resident for
+                # the last prefill layers' own compute), split across the depth boundary layers.
+                free_experts = max(0, cache.num_slots - depth * self.num_experts)
+                total_layers = free_experts // max(1, cache.topk_per_layer)          # decode layers we can pin
+                chunk = max(1, total_layers // max(1, depth))                        # layers per boundary layer
+                slot = layer - (num_layers - depth)                                  # 0, 1, ..., depth-1
+                prefetcher.boundary_prefetch_decode(slot * chunk, chunk)
+            else:
+                prefetcher.prefetch_ahead(layer)      # normal streaming wrap
+        elif record_decode_on:                        # decode: record hotness for the next boundary prewarm
+            prefetcher.record_decode(layer, {expert_id: counts[expert_id] for expert_id in needed},
+                                     cache.topk_per_layer)
 
         return final

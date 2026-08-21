@@ -15,6 +15,18 @@ class Scheduler:
         self.block_manager = BlockManager(config.num_kvcache_blocks, config.kvcache_block_size)
         self.waiting: deque[Sequence] = deque()
         self.running: deque[Sequence] = deque()
+        # chunked prefill toggle (default OFF -> exclusive prefill/decode steps, byte-equivalent to
+        # the original scheduler).  ON -> decode-maximal: one step mixes decode (1 tok each) + a
+        # prefill chunk, bounded by max_num_batched_tokens (and optional long_prefill_token_threshold).
+        self.chunked_prefill = getattr(config, "chunked_prefill", False)
+        self.long_prefill_token_threshold = getattr(config, "long_prefill_token_threshold", 0)
+        self.prefill_is_last = False    # set by _schedule_exclusive: is this prefill step the last before decode?
+        # PHASE-SWITCH Part 2(a): fewer/larger prefill waves. When switch_p2 is on, a prefill wave only
+        # STARTS once KV drains to <= switch_p2_low, then (p2_prefilling) fills until KV is full -> far
+        # fewer decode<->prefill switches (each pays a streaming<->topk re-warm). Default OFF = unchanged.
+        self.switch_p2 = False
+        self.switch_p2_low = 0.5
+        self.p2_prefilling = False
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -22,12 +34,92 @@ class Scheduler:
     def add(self, seq: Sequence):
         self.waiting.append(seq)
 
-    def schedule(self) -> tuple[list[Sequence], bool]:
+    def schedule(self) -> tuple[list[Sequence], bool | None]:
+        # OFF: exclusive prefill/decode steps (unchanged).  ON: one mixed step (is_prefill=None).
+        if self.chunked_prefill:
+            return self._schedule_chunked()
+        return self._schedule_exclusive()
+
+    def _schedule_chunked(self) -> tuple[list[Sequence], None]:
+        """Decode-maximal chunked prefill: schedule every running (decoding) seq 1 token first, then
+        fill the remaining token budget with a prefill chunk from the waiting queue.  Returns
+        (mixed_seqs, None) -- is_prefill=None signals the runner to use the unified mixed path.
+
+        Each seq's num_scheduled_tokens is set the same way as prefill (chunk) / decode (1); the mixed
+        input prep + varlen attention then handle both uniformly (see docs/chunked_prefill_plan.md)."""
+        scheduled: list[Sequence] = []
+        num_batched = 0
+        budget = self.max_num_batched_tokens
+        threshold = self.long_prefill_token_threshold
+
+        # (a) decode: every running seq gets 1 token (protect ITL), with preemption if KV is full.
+        # Mirror the exclusive decode loop: pop-from-left, preempt-from-right, re-add via extendleft --
+        # so preemption only ever evicts an UNPROCESSED seq, never one already scheduled this step.
+        decode_scheduled: list[Sequence] = []
+        while self.running and num_batched < budget and \
+                len(decode_scheduled) < self.max_num_seqs:
+            seq = self.running.popleft()
+            while not self.block_manager.can_append(seq):
+                if self.running:
+                    self.preempt(self.running.pop())    # evict the newest still-running seq
+                else:
+                    self.preempt(seq)
+                    break
+            else:
+                seq.num_scheduled_tokens = 1
+                seq.is_prefill = False
+                self.block_manager.may_append(seq)
+                decode_scheduled.append(seq)
+                num_batched += 1
+        self.running.extendleft(reversed(decode_scheduled))
+        scheduled.extend(decode_scheduled)
+
+        # (b) prefill: fill the leftover budget with waiting seqs (first one may be chunked).
+        while self.waiting and num_batched < budget and len(scheduled) < self.max_num_seqs:
+            seq = self.waiting[0]
+            if not seq.block_table:
+                num_cached_blocks = self.block_manager.can_allocate(seq)
+                if num_cached_blocks == -1:
+                    break
+                num_tokens = seq.num_tokens - num_cached_blocks * self.block_size
+            else:
+                num_tokens = seq.num_tokens - seq.num_cached_tokens
+            n = min(num_tokens, budget - num_batched)
+            if threshold:
+                n = min(n, threshold)
+            if n <= 0:
+                break
+            if not seq.block_table:
+                self.block_manager.allocate(seq, num_cached_blocks)
+            seq.num_scheduled_tokens = n
+            num_batched += n
+            if seq.num_cached_tokens + n == seq.num_tokens:      # prefill complete -> becomes a decoder
+                seq.status = SequenceStatus.RUNNING
+                self.waiting.popleft()
+                self.running.append(seq)
+                scheduled.append(seq)
+            else:                                                # partial chunk: stays waiting[0], and we
+                scheduled.append(seq)                            # stop (only one seq is chunked per step)
+                break
+        assert scheduled
+        return scheduled, None
+
+    def _schedule_exclusive(self) -> tuple[list[Sequence], bool]:
         scheduled_seqs = []
         num_batched_tokens = 0
 
+        # Part 2(a): gate the START of a prefill wave on KV having drained below switch_p2_low; once a
+        # wave has begun keep filling (p2_prefilling) until KV is full.  This batches the frequent small
+        # prefill injections (one per freed KV block) into a few large waves -> far fewer phase switches.
+        allow_prefill = True
+        if self.switch_p2 and self.waiting:
+            used_frac = len(self.block_manager.used_block_ids) / max(1, len(self.block_manager.blocks))
+            if not self.p2_prefilling and used_frac <= self.switch_p2_low:
+                self.p2_prefilling = True                    # KV drained enough -> open a new wave
+            allow_prefill = self.p2_prefilling
+
         # prefill
-        while self.waiting and len(scheduled_seqs) < self.max_num_seqs:
+        while allow_prefill and self.waiting and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.waiting[0]
             remaining = self.max_num_batched_tokens - num_batched_tokens
             if remaining == 0:
@@ -52,7 +144,14 @@ class Scheduler:
             scheduled_seqs.append(seq)
 
         if scheduled_seqs:
+            # PHASE-SWITCH Part 1 signal: this prefill step is the LAST before decode iff no further
+            # prefill can be admitted next (waiting empty, or the next waiting seq can't get KV) while
+            # there ARE running seqs to decode.  Known BEFORE this prefill step's forward runs.
+            self.prefill_is_last = bool(self.running) and (
+                not self.waiting or self.block_manager.can_allocate(self.waiting[0]) == -1)
             return scheduled_seqs, True
+        self.prefill_is_last = False
+        self.p2_prefilling = False       # nothing prefilled this step -> the wave (if any) is over
 
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
@@ -78,12 +177,15 @@ class Scheduler:
         self.block_manager.deallocate(seq)
         self.waiting.appendleft(seq)
 
-    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool):
+    def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool = None):
         for seq, token_id in zip(seqs, token_ids):
             self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
-            if is_prefill and seq.num_cached_tokens < seq.num_tokens:
+            # Per-seq (works for exclusive AND mixed steps): a seq that has NOT finished prefill
+            # (cached < total prompt) produces no token this step; equivalent to the old
+            # `is_prefill and cached < total` because a decoding seq always has cached == total.
+            if seq.num_cached_tokens < seq.num_tokens:
                 continue
             seq.append_token(token_id)
             if (not seq.ignore_eos and token_id == self.eos) or seq.num_completion_tokens == seq.max_tokens:

@@ -57,8 +57,8 @@ def _steady(steps: list, lo: float = 0.3, hi: float = 0.8) -> dict:
 
 
 def worker(cap: int, expdir: str) -> None:
-    from nanovllm.engine.offload_harness import OffloadHarness
-    harness = OffloadHarness(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
+    from nanovllm.engine.offload_engine import OffloadEngine
+    harness = OffloadEngine(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
                        max_num_seqs=512, max_num_batched_tokens=4096)
     for name, rate in CELLS:
         _, ctx, gen, N = WL[name]
@@ -84,9 +84,9 @@ def worker(cap: int, expdir: str) -> None:
 def dynamic_worker(cap: int, expdir: str) -> None:
     """Fluctuating-load scenario (folds in the old run_shadow): the online controller watches a
     light→heavy→light stream at a fixed cap and emits the cap-change 契机 timeline (no actuation)."""
-    from nanovllm.engine.offload_harness import OffloadHarness
+    from nanovllm.engine.offload_engine import OffloadEngine
     ctx, gen, N, sched = DYNAMIC
-    harness = OffloadHarness(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
+    harness = OffloadEngine(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
                        max_num_seqs=512, max_num_batched_tokens=4096)
     controller = harness.make_controller(ctx, gen, CALIB)
     prompts = [make_prompt(ctx, seed=r) for r in range(N)]

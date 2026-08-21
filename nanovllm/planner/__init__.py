@@ -7,7 +7,7 @@ Public API (docs/cost_model.md):
   * TwoKnobController -- num_slots (live) + window_layers (scaffolded) controller for the unified pool.
 
 This lives inside the package (not scripts/) so the engine harness can attach a controller as a
-built-in capability -- any experiment that calls OffloadHarness.run_batch can opt into it.
+built-in capability -- any experiment that calls OffloadEngine.run_batch can opt into it.
 """
 from nanovllm.planner.cost_model import CostModel, KV_BLOCKS
 from nanovllm.planner.controller import (

@@ -1,6 +1,6 @@
 """Smoke test for the pure-GPU offload stack: load Qwen3-30B-A3B, run a few requests through the
 vanilla scheduler + flash attention + streamed experts, print output + timings.  Confirms the
-whole rewrite (loader -> OffloadHarness -> vanilla Scheduler/Attention -> OffloadedExperts) works.
+whole rewrite (loader -> OffloadEngine -> vanilla Scheduler/Attention -> OffloadedExperts) works.
 """
 import os
 import sys
@@ -9,14 +9,14 @@ sys.path.insert(0, "/root/nano-vllm")
 import torch
 from transformers import AutoTokenizer
 
-from nanovllm.engine.offload_harness import OffloadHarness
+from nanovllm.engine.offload_engine import OffloadEngine
 
 MODEL = "/root/models/qwen3-30b"
 
 
 def main() -> None:
     print("[smoke] loading ...", flush=True)
-    harness = OffloadHarness(MODEL, gpu_cache_experts=32, gpu_memory_utilization=0.9)
+    harness = OffloadEngine(MODEL, gpu_cache_experts=32, gpu_memory_utilization=0.9)
     tokenizer = AutoTokenizer.from_pretrained(MODEL)
 
     prompts = ["The capital of France is", "List three primary colors:"]

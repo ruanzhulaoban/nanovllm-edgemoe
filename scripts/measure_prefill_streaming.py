@@ -37,10 +37,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import numpy as np
 
 from scripts.bench_common import make_prompt
-from nanovllm.engine.offload_harness import OffloadHarness
+from nanovllm.engine.offload_engine import OffloadEngine
 
 
-def measure(harness: OffloadHarness, prompts_of, phase_aware: bool, prefetch: bool, full_layer: bool,
+def measure(harness: OffloadEngine, prompts_of, phase_aware: bool, prefetch: bool, full_layer: bool,
             num_seqs: int, warmups: int = 5, iters: int = 3) -> dict:
     """Return the segment breakdown (ms) of one prefill forward for a config, via CUDA-event timing."""
     runtime = harness.runtime
@@ -79,7 +79,7 @@ def main() -> None:
     parser.add_argument("--batch", type=int, default=16, help="prefill sequences (512 tokens each)")
     args = parser.parse_args()
 
-    harness = OffloadHarness(args.model, num_slots=args.num_slots, quant="fp8",
+    harness = OffloadEngine(args.model, num_slots=args.num_slots, quant="fp8",
                              gpu_memory_utilization=0.92, kv_mem_gib=3,
                              max_num_seqs=max(64, args.batch * 2), max_num_batched_tokens=8192)
     seed = [240000]

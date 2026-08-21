@@ -62,7 +62,17 @@ class Attention(nn.Module):
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
-        if context.is_prefill:
+        if context.mixed:
+            # chunked prefill: ONE varlen+paged call for the whole mixed batch.  Prefill chunks are
+            # long cu_seqlens_q spans, decode tokens are length-1 spans; both read all their KV from
+            # the paged cache (cu_seqlens_k spans cached+new).  causal=True is bottom-right aligned, so
+            # a chunk's queries see all prior cached KV + causal within the chunk, and a decode's 1
+            # query sees its whole KV -- exactly the exclusive prefill/decode semantics, unified.
+            o = flash_attn_varlen_func(q, k_cache, v_cache,
+                                       max_seqlen_q=context.max_seqlen_q, cu_seqlens_q=context.cu_seqlens_q,
+                                       max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
+                                       softmax_scale=self.scale, causal=True, block_table=context.block_tables)
+        elif context.is_prefill:
             if context.block_tables is not None:    # prefix cache
                 k, v = k_cache, v_cache
             o = flash_attn_varlen_func(q, k, v,

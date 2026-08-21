@@ -30,15 +30,18 @@ class _Cfg:
     """Minimal config for vanilla Scheduler (mirrors the fields it reads on nanovllm.config.Config)."""
 
     def __init__(self, max_num_seqs: int, max_num_batched_tokens: int, block_size: int,
-                 num_kvcache_blocks: int, eos: int) -> None:
+                 num_kvcache_blocks: int, eos: int, chunked_prefill: bool = False,
+                 long_prefill_token_threshold: int = 0) -> None:
         self.max_num_seqs = max_num_seqs
         self.max_num_batched_tokens = max_num_batched_tokens
         self.kvcache_block_size = block_size
         self.num_kvcache_blocks = num_kvcache_blocks
         self.eos = eos
+        self.chunked_prefill = chunked_prefill
+        self.long_prefill_token_threshold = long_prefill_token_threshold
 
 
-class OffloadHarness:
+class OffloadEngine:
     """Loads Qwen3-MoE with expert offload and drives batches through vanilla scheduling."""
 
     def __init__(self, model_path: str, *, gpu_cache_experts: int = 32, num_slots: int | None = None,
@@ -46,12 +49,15 @@ class OffloadHarness:
                  gpu_memory_utilization: float = 0.9, kv_mem_gib: float | None = None,
                  block_size: int = 256, max_num_seqs: int = 512, max_num_batched_tokens: int = 32768,
                  cpu_mem_limit_gib: float | None = None, disk_latency_ms: float = 0.0,
+                 chunked_prefill: bool = False, long_prefill_token_threshold: int = 0,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
-        num_slots // L."""
+        num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
+        chunk (see docs/chunked_prefill_plan.md); OFF is byte-equivalent to exclusive scheduling."""
         self.device = device
         self.block_size = block_size
+        self.chunked_prefill = chunked_prefill
         self.model, self.runtime, self.store, self.cache = load_qwen3_moe(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
@@ -73,7 +79,9 @@ class OffloadHarness:
         Sequence.block_size = block_size
         # vanilla Scheduler builds its own BlockManager from config.num_kvcache_blocks
         self.scheduler = Scheduler(
-            _Cfg(max_num_seqs, max_num_batched_tokens, block_size, num_blocks, eos=-1))
+            _Cfg(max_num_seqs, max_num_batched_tokens, block_size, num_blocks, eos=-1,
+                 chunked_prefill=chunked_prefill,
+                 long_prefill_token_threshold=long_prefill_token_threshold))
         print(f"[harness] expert pool={self.num_slots} slots (decode top-{self.cache.topk_per_layer}"
               f"/layer), KV pool={num_blocks} blocks "
               f"({num_blocks * self._kv_block_bytes() / (1 << 30):.1f} GiB); "
@@ -128,10 +136,16 @@ class OffloadHarness:
             for pos in range(seq.num_cached_tokens, seq.num_cached_tokens + num_new_tokens):
                 slot_mapping.append(seq.block_table[pos // self.block_size] * self.block_size
                                     + pos % self.block_size)
+        # When ANY seq has cached KV (prefix-cache hit OR chunked continuation), cu_seqlens_k spans
+        # more than the just-computed k rows, so attention MUST read the cached KV from the paged
+        # cache via block_tables (see model_runner.prepare_prefill).  Without this, a prefill step
+        # with num_cached_tokens>0 reads out-of-bounds / garbage KV.
+        block_tables = (self._block_tables(seqs)
+                        if cu_seqlens_k[-1] > cu_seqlens_q[-1] else None)
         set_context(True,
                     self._cuda(cu_seqlens_q, torch.int32), self._cuda(cu_seqlens_k, torch.int32),
                     max_seqlen_q, max_seqlen_k,
-                    self._cuda(slot_mapping, torch.int32), None, None)
+                    self._cuda(slot_mapping, torch.int32), None, block_tables)
         return self._cuda(input_ids, torch.int64), self._cuda(positions, torch.int64)
 
     def _prepare_decode(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
@@ -146,6 +160,35 @@ class OffloadHarness:
                     context_lens=self._cuda(context_lens, torch.int32), block_tables=block_tables)
         return self._cuda(input_ids, torch.int64), self._cuda(positions, torch.int64)
 
+    def _prepare_mixed(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
+        """Chunked prefill: build ONE batch mixing prefill chunks and decode tokens.  Same per-seq
+        (num_cached, num_scheduled) formula as prefill -- a decode seq is just num_scheduled=1 with
+        num_cached=num_tokens-1 (input = its last token).  Always carries block_tables so the varlen
+        attention reads each seq's full KV (cached+new) from the paged cache."""
+        input_ids, positions = [], []
+        cu_seqlens_q, cu_seqlens_k = [0], [0]
+        max_seqlen_q = max_seqlen_k = 0
+        slot_mapping = []
+        for seq in seqs:
+            num_new = seq.num_scheduled_tokens
+            cached = seq.num_cached_tokens
+            input_ids.extend(seq[cached:cached + num_new])
+            positions.extend(range(cached, cached + num_new))
+            cu_seqlens_q.append(cu_seqlens_q[-1] + num_new)
+            cu_seqlens_k.append(cu_seqlens_k[-1] + cached + num_new)
+            max_seqlen_q = max(max_seqlen_q, num_new)
+            max_seqlen_k = max(max_seqlen_k, cached + num_new)
+            for pos in range(cached, cached + num_new):
+                slot_mapping.append(seq.block_table[pos // self.block_size] * self.block_size
+                                    + pos % self.block_size)
+        # is_prefill=True keeps the MoE phase-aware path in its prefill (streaming) policy for mixed
+        # steps (initial policy; per-token P/D expert-cache coexistence is future work -- three-way).
+        set_context(True,
+                    self._cuda(cu_seqlens_q, torch.int32), self._cuda(cu_seqlens_k, torch.int32),
+                    max_seqlen_q, max_seqlen_k,
+                    self._cuda(slot_mapping, torch.int32), None, self._block_tables(seqs), mixed=True)
+        return self._cuda(input_ids, torch.int64), self._cuda(positions, torch.int64)
+
     def _block_tables(self, seqs: "list[Sequence]") -> "torch.Tensor":
         max_len = max(len(seq.block_table) for seq in seqs)
         rows = [seq.block_table + [-1] * (max_len - len(seq.block_table)) for seq in seqs]
@@ -156,11 +199,19 @@ class OffloadHarness:
 
     # -- one engine step ---------------------------------------------------
     @torch.inference_mode()
-    def _step(self) -> "tuple[list[Sequence], bool, int]":
-        seqs, is_prefill = self.scheduler.schedule()
+    def _step(self) -> "tuple[list[Sequence], bool | None, int, int]":
+        seqs, is_prefill = self.scheduler.schedule()   # is_prefill=None -> mixed (chunked prefill) step
+        # PHASE-SWITCH Part 1: tell the MoE runtime whether this prefill step is the last before decode,
+        # so its last layers redirect the wrap-around prefetch to prewarm the decode top-k.
+        self.runtime.prefill_is_last = bool(is_prefill) and self.scheduler.prefill_is_last
+        if is_prefill is False and self.runtime.switch_p1:   # decode step: unpin the boundary prewarm
+            self.runtime.prefetcher.release_boundary()
         num_tokens = sum(s.num_scheduled_tokens for s in seqs)   # before postprocess resets it to 0
-        input_ids, positions = (self._prepare_prefill(seqs) if is_prefill
-                                else self._prepare_decode(seqs))
+        if is_prefill is None:                          # mixed
+            input_ids, positions = self._prepare_mixed(seqs)
+        else:
+            input_ids, positions = (self._prepare_prefill(seqs) if is_prefill
+                                    else self._prepare_decode(seqs))
         if getattr(self, "_time_model", False):      # diagnostic: GPU-time the whole model forward
             start_event = torch.cuda.Event(enable_timing=True); start_event.record()
             hidden = self.model(input_ids, positions)
@@ -168,16 +219,20 @@ class OffloadHarness:
             self._model_events = (start_event, end_event)
         else:
             hidden = self.model(input_ids, positions)
-        if is_prefill:
-            # only each sequence's LAST token yields its next token; slice so lm_head is
-            # [num_seqs, vocab] not [total_prefill_tokens, vocab] -- avoids a huge matmul/OOM AND
-            # correctly pairs one output token per sequence (cu_seqlens_q[i+1]-1 = seq i's last token).
+        if is_prefill is not False:                  # prefill (True) OR mixed (None): one output per seq
+            # each sequence's LAST query token yields its next token; slice so lm_head is
+            # [num_seqs, vocab] not [total_tokens, vocab] -- avoids a huge matmul/OOM AND correctly
+            # pairs one output token per sequence (cu_seqlens_q[i+1]-1 = seq i's last query token).
             hidden = hidden[get_context().cu_seqlens_q[1:] - 1]
         logits = self.model.compute_logits(hidden)
         token_ids = logits.argmax(dim=-1).tolist()
         reset_context()
+        before = [seq.num_completion_tokens for seq in seqs]     # snapshot to count real output tokens
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
-        return seqs, is_prefill, num_tokens
+        # tokens actually emitted this step: decode seqs + seqs that just COMPLETED prefill; a
+        # partial-prefill chunk emits nothing.  (For exclusive decode this equals len(seqs).)
+        produced = sum(seq.num_completion_tokens > b for seq, b in zip(seqs, before))
+        return seqs, is_prefill, num_tokens, produced
 
     # -- load sampling ------------------------------------------------------
     def _sample_load(self, max_tokens: int) -> "tuple[float, float]":
@@ -214,7 +269,7 @@ class OffloadHarness:
     def run_batch(self, prompts: "list[list[int]]", max_tokens: int, measure_coverage: bool = False,
                   sample_interval: float = 1.0, rate: float | None = None, seed: int = 0,
                   step_log: bool = False, rate_schedule: "list[tuple[float, float]] | None" = None,
-                  on_step=None, controller=None) -> dict:
+                  on_step=None, controller=None, gen_lengths: "list[int] | None" = None) -> dict:
         """Submit prompts and drive to completion, returning timings + a load timeseries.
 
         `rate` (requests/s) makes arrivals a Poisson process (exponential inter-arrival times); a
@@ -236,7 +291,7 @@ class OffloadHarness:
         self.cache.swap_ins = 0
         self.store.reset_stats()
         coverage = self.runtime.coverage = [] if measure_coverage else None
-        prefill_s = decode_s = 0.0
+        prefill_s = decode_s = mixed_s = 0.0
         decode_tokens = 0
         load = {"t": [], "kv_util": [], "demand_util": []}   # load timeseries (sampled by wall time)
         steps = [] if step_log else None                     # per-step trace for cost-model fitting
@@ -260,15 +315,19 @@ class OffloadHarness:
                 clock += rng.expovariate(active_rate) if active_rate > 0 else 1e9
             elif rate:
                 clock += rng.expovariate(rate)          # exponential inter-arrival (Poisson process)
-        pending = list(zip(arrivals, prompts))          # (arrival_time, prompt) queue, in order
+        pending = list(zip(arrivals, prompts, range(len(prompts))))   # (arrival, prompt, index), in order
 
         torch.cuda.synchronize()
         start_time = time.perf_counter()
 
         def admit_due(now: float) -> None:              # add every request whose arrival has passed
             while pending and pending[0][0] <= now - start_time:
-                _, token_ids = pending.pop(0)
-                seq = Sequence(list(token_ids), params)
+                _, token_ids, idx = pending.pop(0)
+                # HETEROGENEOUS output lengths: per-request max_tokens when gen_lengths is given, else the
+                # shared homogeneous `params` (default -> byte-identical to the original homogeneous path).
+                seq_params = (params if gen_lengths is None
+                              else SamplingParams(max_tokens=int(gen_lengths[idx]), ignore_eos=True))
+                seq = Sequence(list(token_ids), seq_params)
                 submit[seq.seq_id] = now
                 self.scheduler.add(seq)
 
@@ -283,18 +342,21 @@ class OffloadHarness:
             needed_before = self.runtime.needed_total
             hits_before = self.runtime.hit_total
             t_step = time.perf_counter()
-            seqs, is_prefill, num_tokens = self._step()
+            seqs, is_prefill, num_tokens, produced = self._step()
             torch.cuda.synchronize()
             now = time.perf_counter()
-            if is_prefill:
+            if is_prefill is None:                    # mixed (chunked prefill) step: decode + prefill chunk
+                mixed_s += now - t_step
+                decode_tokens += produced             # only seqs that emitted a token (not partial chunks)
+            elif is_prefill:
                 prefill_s += now - t_step
             else:
                 decode_s += now - t_step
-                decode_tokens += len(seqs)             # one token per seq per decode step
+                decode_tokens += produced             # == len(seqs) for an exclusive decode step
             if steps is not None or on_step is not None or controller is not None:
                 block_manager = self.scheduler.block_manager  # per-step telemetry row (trace + controller)
                 row = {
-                    "phase": "prefill" if is_prefill else "decode",
+                    "phase": "mixed" if is_prefill is None else ("prefill" if is_prefill else "decode"),
                     "batch": len(seqs),                # concurrent seqs this step (= B for decode)
                     "tokens": num_tokens,              # rows through the MoE this step (= W)
                     "step_s": now - t_step,            # wall time for this step (post-sync)
@@ -312,7 +374,9 @@ class OffloadHarness:
                 if controller is not None:
                     controller.observe(row, now - start_time)  # feed the built-in online controller
             for seq in seqs:
-                if is_prefill and seq.seq_id not in prefill_start:
+                # a seq's first appearance is always a prefill (True) or mixed prefill-chunk (None)
+                # step, never an exclusive decode -- record its prefill start for TTFT decomposition.
+                if is_prefill is not False and seq.seq_id not in prefill_start:
                     prefill_start[seq.seq_id] = t_step   # admission → prefill start (TTFT decomposition)
                 # first token = when the request produces its first completion token — that is at
                 # PREFILL COMPLETION (the prefill step's postprocess appends it), NOT the first decode
@@ -343,10 +407,13 @@ class OffloadHarness:
         prefill_time = {seq_id: first_tok[seq_id] - prefill_start[seq_id]
                         for seq_id in first_tok if seq_id in prefill_start}
         makespan = max(finish.values()) - start_time if finish else 0.0
+        jct = {seq_id: finish[seq_id] - submit[seq_id] for seq_id in finish}   # per-request completion time
         return {
-            "ttft": ttft, "completions": completions,
-            "prefill_s": prefill_s, "decode_s": decode_s,
-            "decode_tp": decode_tokens / decode_s if decode_s > 0 else 0.0,   # decode-phase tokens/s
+            "ttft": ttft, "jct": jct, "completions": completions,
+            "prefill_s": prefill_s, "decode_s": decode_s, "mixed_s": mixed_s,
+            # decode throughput: exclusive steps put decode wall in decode_s; chunked puts it in
+            # mixed_s (decode tokens are emitted inside mixed steps).  Use whichever carried the tokens.
+            "decode_tp": decode_tokens / (decode_s + mixed_s) if (decode_s + mixed_s) > 0 else 0.0,
             "e2e_tp": decode_tokens / makespan if makespan > 0 else 0.0,      # end-to-end tokens/s
             "swaps": self.cache.swap_ins, "disk_misses": self.store.disk_misses,
             "makespan": makespan,

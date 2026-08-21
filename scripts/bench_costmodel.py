@@ -60,9 +60,9 @@ def _dump(expdir: str, cap: int, mode: str, W: int | str, meta: dict, steps: lis
 
 def worker(cap: int, expdir: str) -> None:
     """One warm process for a fixed cap: sweep every decode + prefill W point, dump per-step traces."""
-    from nanovllm.engine.offload_harness import OffloadHarness
+    from nanovllm.engine.offload_engine import OffloadEngine
     # load once; mnbt high enough for the biggest prefill W, max_num_seqs high enough for the biggest batch
-    harness = OffloadHarness(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
+    harness = OffloadEngine(MODEL, gpu_cache_experts=cap, gpu_memory_utilization=0.9,
                        max_num_seqs=512, max_num_batched_tokens=max(PREFILL_W))
     num_blocks = harness.num_kvcache_blocks
 
