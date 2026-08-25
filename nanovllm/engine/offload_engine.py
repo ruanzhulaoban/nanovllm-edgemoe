@@ -15,6 +15,7 @@ only adds the two research knobs plus expert streaming on top:
 The KV cache tensor + slot_mapping/context wiring live here (nano-vllm keeps them in ModelRunner,
 which is hardcoded to the dense model); the scheduling and attention code paths are unchanged.
 """
+import heapq
 import time
 
 import torch
@@ -22,6 +23,7 @@ import torch
 from nanovllm.engine.scheduler import Scheduler
 from nanovllm.engine.sequence import Sequence
 from nanovllm.engine.qwen3_moe_loader import load_qwen3_moe
+from nanovllm.engine.super_cell import SuperCellAllocator
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, reset_context, get_context
 
@@ -50,6 +52,8 @@ class OffloadEngine:
                  block_size: int = 256, max_num_seqs: int = 512, max_num_batched_tokens: int = 32768,
                  cpu_mem_limit_gib: float | None = None, disk_latency_ms: float = 0.0,
                  chunked_prefill: bool = False, long_prefill_token_threshold: int = 0,
+                 kv_block_contiguous: bool = False, unified_pager: bool = False,
+                 unified_total_cells: int | None = None,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
@@ -58,6 +62,27 @@ class OffloadEngine:
         self.device = device
         self.block_size = block_size
         self.chunked_prefill = chunked_prefill
+        self.kv_block_contiguous = kv_block_contiguous   # KV layout: block-first (a block is contiguous) for the pager
+        self.unified_pager = unified_pager               # KV blocks & expert slots share ONE super-cell arena (movable boundary)
+        self.allocator = None
+        # cyclic mini-batch 流水线(默认关,enable_cyclic 开启)。一个周期:
+        #   prefill 相位: 打满 KV 聚集一个 wave -> 切 decode
+        #   decode  相位: 每步把已完成 seq 释放的 KV 翻成 expert cache 提命中(auto_grow);当本 wave
+        #                 完成 reprefill_frac 比例的 batch 后 shrink 回 min-cap,重新 prefill,如此往复
+        self.auto_grow_on = False              # decode 中途 grow cap(cyclic 的组成部分)
+        self.target_expert_cells = 0           # grow 的名义上限(= 整个 arena;实际由 running 的 KV 需求封顶)
+        self.cyclic_on = False
+        self.cyclic_phase = "prefill"
+        self.cyclic_min_cells = 0              # streaming-prefill 地板(= 起步 min-cap)
+        self.cyclic_reprefill_frac = 0.4       # decode 完成这么多比例的 wave batch 后切回 prefill
+        self.cyclic_wave_peak = 0              # 本 wave 进入 decode 时的 running 数(算完成比例用)
+        self.cyclic_events: list = []          # (t_rel, event, expert_cells, running) 相位切换 trace
+        self.unified_total_cells = unified_total_cells    # force arena size C (same-HBM comparisons); else derive from KV budget
+        # E2E 细粒度拆分(诊断,默认关):按 prefill/decode/mixed 分桶累加 GPU 分段时间
+        self.breakdown = False
+        self._bd = None
+        self._switch_ms = 0.0                              # grow_cap/shrink_cap 的累计 CPU 延迟(手动移动边界)
+        self._cap_peak_cells = 0                           # expert_cells 运行峰值
         self.model, self.runtime, self.store, self.cache = load_qwen3_moe(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
@@ -69,7 +94,10 @@ class OffloadEngine:
         self.num_slots = self.cache.num_slots            # flat expert pool size (the cap↔KV knob)
 
         num_blocks = self._num_kv_blocks(gpu_memory_utilization, kv_mem_gib)
-        self._alloc_kv_cache(num_blocks)
+        if self.unified_pager:
+            num_blocks = self._alloc_shared_arena(num_blocks)   # arena carves both pools; returns KV blocks
+        else:
+            self._alloc_kv_cache(num_blocks)
         self.num_kvcache_blocks = num_blocks
         # Empty-pool KV capacity, backed out from this one measured (num_slots, KV_blocks) point (DERIVED,
         # not hardcoded): kv_total = KV_blocks + blocks_per_expert · num_slots.  The controller uses it
@@ -82,6 +110,14 @@ class OffloadEngine:
             _Cfg(max_num_seqs, max_num_batched_tokens, block_size, num_blocks, eos=-1,
                  chunked_prefill=chunked_prefill,
                  long_prefill_token_threshold=long_prefill_token_threshold))
+        if self.unified_pager:
+            # per-cell allocator: any cell can flip KV<->expert, so shrink may return a HIGH physical block
+            # id (an initially-expert cell).  Size the block manager to ALL C*blocks_per_cell physical blocks; free list
+            # stays the initial KV cells (bottom, contiguous) -- the top expert-cell blocks are just not free.
+            from nanovllm.engine.block_manager import Block
+            block_manager = self.scheduler.block_manager
+            total = self.allocator.C * self.allocator.blocks_per_cell
+            block_manager.blocks += [Block(i) for i in range(len(block_manager.blocks), total)]
         print(f"[harness] expert pool={self.num_slots} slots (decode top-{self.cache.topk_per_layer}"
               f"/layer), KV pool={num_blocks} blocks "
               f"({num_blocks * self._kv_block_bytes() / (1 << 30):.1f} GiB); "
@@ -107,17 +143,228 @@ class OffloadEngine:
 
     def _alloc_kv_cache(self, num_blocks: int) -> None:
         config = self.cfg
-        self.kv_cache = torch.empty(2, config["num_hidden_layers"], num_blocks, self.block_size,
-                                    config["num_key_value_heads"], config["head_dim"],
-                                    dtype=self.dtype, device=self.device)
+        L, kvh, hd = config["num_hidden_layers"], config["num_key_value_heads"], config["head_dim"]
+        if self.kv_block_contiguous:
+            # block-first layout: a whole KV block (all layers, K&V) is CONTIGUOUS -> a block is a
+            # movable super-cell for the unified pager.  k_cache/v_cache become STRIDED per-layer views
+            # (block-dim stride = 2*L*block_size*kvh*hd); flash_attn + store_kvcache handle the stride.
+            self.kv_cache = torch.empty(num_blocks, 2, L, self.block_size, kvh, hd,
+                                        dtype=self.dtype, device=self.device)
+            k_view = lambda lid: self.kv_cache[:, 0, lid]
+            v_view = lambda lid: self.kv_cache[:, 1, lid]
+        else:
+            self.kv_cache = torch.empty(2, L, num_blocks, self.block_size, kvh, hd,
+                                        dtype=self.dtype, device=self.device)
+            k_view = lambda lid: self.kv_cache[0, lid]
+            v_view = lambda lid: self.kv_cache[1, lid]
+        self._wire_kv_layers(k_view, v_view)
+
+    def _wire_kv_layers(self, k_view, v_view) -> None:
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
-                module.k_cache = self.kv_cache[0, layer_id]
-                module.v_cache = self.kv_cache[1, layer_id]
+                module.k_cache = k_view(layer_id)
+                module.v_cache = v_view(layer_id)
                 layer_id += 1
-        assert layer_id == config["num_hidden_layers"], \
-            f"wired {layer_id} kv layers, expected {config['num_hidden_layers']}"
+        assert layer_id == self.cfg["num_hidden_layers"], \
+            f"wired {layer_id} kv layers, expected {self.cfg['num_hidden_layers']}"
+
+    # -- unified pager: KV blocks & expert slots share ONE super-cell arena --------------------
+    def _alloc_shared_arena(self, target_kv_blocks: int) -> int:
+        """Carve ONE bf16 arena into super-cells shared by the KV cache (block-contiguous) and the
+        expert pool (slot-contiguous).  The expert cache's weight pool is REBOUND to arena views (old
+        pool freed first, so no transient double-alloc).  Returns the initial KV block capacity.
+        Both pools are bf16 + cell-aligned, so the arena reshapes losslessly to a [C*3,block] KV view
+        and a [C*8,slot] expert view that alias the same storage; the movable boundary (grow_cap) then
+        flips FREE KV cells into expert slots with zero copy.  See super_cell.SuperCellAllocator."""
+        cfg = self.cfg
+        L, kvh, hd = cfg["num_hidden_layers"], cfg["num_key_value_heads"], cfg["head_dim"]
+        H, I = cfg["hidden_size"], cfg["moe_intermediate_size"]
+        gu_numel = 2 * I * H                       # gate_up per slot
+        slot_numel = gu_numel + H * I             # + down  == 3*I*H  (9 MiB bf16)
+        block_numel = 2 * L * self.block_size * kvh * hd    # block-contiguous (24 MiB bf16)
+        itemsize = self.dtype.itemsize
+        alloc = SuperCellAllocator(num_cells=1, slot_bytes=slot_numel * itemsize, block_bytes=block_numel * itemsize)
+        slots_per_cell, blocks_per_cell = alloc.slots_per_cell, alloc.blocks_per_cell            # 8, 3
+        cell_numel = alloc.cell_bytes // itemsize
+        expert_cells = alloc.cells_for_slots(self.num_slots)              # ceil(num_slots/8)
+        if self.unified_total_cells is not None:
+            C = self.unified_total_cells                                  # forced arena size (same-HBM comparison)
+            kv_cells = C - expert_cells
+            assert kv_cells >= 1, f"unified_total_cells={C} too small for {expert_cells} expert cells"
+        else:
+            kv_cells = max(1, target_kv_blocks // blocks_per_cell)                    # floor to whole cells
+            C = expert_cells + kv_cells
+        self.allocator = SuperCellAllocator(C, slot_numel * itemsize, block_numel * itemsize, expert_cells=expert_cells)
+        self._init_expert_cells = expert_cells       # 构造时的边界(min-cap 地板);批次/config 间重置到此
+        self.allocator.check_invariants()
+
+        # free the loader's self-owned expert pool BEFORE allocating the arena (no double-alloc peak)
+        self.cache._gate_up = None; self.cache._down = None
+        torch.cuda.empty_cache()
+        self.kv_arena = torch.empty(C * cell_numel, dtype=self.dtype, device=self.device)
+        # KV view: block-contiguous [C*3, 2, L, bs, Hkv, hd] (block b at b*block_numel)
+        self.kv_cache = self.kv_arena.view(C * blocks_per_cell, 2, L, self.block_size, kvh, hd)
+        self._wire_kv_layers(lambda lid: self.kv_cache[:, 0, lid], lambda lid: self.kv_cache[:, 1, lid])
+        # expert view: slot-contiguous [C*8, ...] aliasing the SAME arena (slot p at p*slot_numel)
+        gate_up = self.kv_arena.as_strided((C * slots_per_cell, 2 * I, H), (slot_numel, H, 1))
+        down = self.kv_arena.as_strided((C * slots_per_cell, H, I), (slot_numel, I, 1), gu_numel)
+        self.cache.attach_external_pool(gate_up, down, list(self.allocator.expert_slot_ids()))
+        self.num_slots = self.cache.num_slots            # view length (physical id space)
+        print(f"[unified-pager] arena {C} cells×{cell_numel*itemsize>>20}MiB = {C*cell_numel*itemsize/(1<<30):.1f} GiB | "
+              f"expert_cells={expert_cells} ({self.allocator.expert_slots} slots) | "
+              f"kv_cells={kv_cells} ({self.allocator.kv_blocks} blocks)", flush=True)
+        return self.allocator.kv_blocks
+
+    def grow_cap(self, n_cells: int = 1) -> "tuple[list[int], list[int]]":
+        """Flip up to `n_cells` FREE KV super-cells (ANYWHERE -- per-cell state, not just the top) into
+        expert slots.  A cell is eligible iff its physical KV blocks are all currently free; picks any
+        such cells -> no fragmentation (long seqs pinning the top no longer block us).  Metadata-only
+        (zero copy).  Returns (new_expert_slot_ids, freed_kv_block_ids) -- may be fewer than n_cells."""
+        assert self.allocator is not None, "grow_cap requires unified_pager=True"
+        _t0 = time.perf_counter()
+        allocator = self.allocator
+        block_manager = self.scheduler.block_manager
+        free = set(block_manager.free_block_ids)
+        # scan from HIGH cells: min-heap allocation packs occupancy in low ids, so high cells go fully empty
+        picked = [c for c in reversed(allocator.kv_cell_list()) if all(b in free for b in allocator.cell_blocks(c))][:n_cells]
+        new_slots, freed_blocks = [], []
+        for c in picked:
+            slots, blocks = allocator.to_expert(c)
+            for b in blocks:
+                block_manager.free_block_ids.remove(b)                         # no longer allocatable as KV
+                blk = block_manager.blocks[b]
+                if blk.hash != -1:
+                    block_manager.hash_to_block_id.pop(blk.hash, None); blk.hash = -1; blk.token_ids = []
+            new_slots += slots; freed_blocks += blocks
+        if picked:
+            heapq.heapify(block_manager.free_block_ids)                    # removed arbitrary ids -> restore heap
+        self.num_kvcache_blocks = allocator.kv_blocks
+        self.cache.add_free_slots(new_slots)
+        self._cap_peak_cells = max(self._cap_peak_cells, allocator.expert_cells)   # 真实 cap 峰值
+        self._switch_ms += (time.perf_counter() - _t0) * 1000       # 动态切换延迟
+        return new_slots, freed_blocks
+
+    def shrink_cap(self, n_cells: int = 1) -> "tuple[list[int], list[int]]":
+        """Flip up to `n_cells` EXPERT super-cells (whose slots are not pinned) back to KV.  Evicts the
+        reclaimed expert slots (reloadable cache -> lossless), returns their bytes to the KV pool, lowers
+        topk to match.  Per-cell -> picks any evictable expert cell.  Metadata-only (zero copy).
+        Returns (removed_expert_slot_ids, new_kv_block_ids)."""
+        assert self.allocator is not None, "shrink_cap requires unified_pager=True"
+        _t0 = time.perf_counter()
+        allocator = self.allocator
+        block_manager = self.scheduler.block_manager
+        pinned = self.cache._pinned
+        picked = [c for c in allocator.expert_cell_list()
+                  if not any(s in pinned for s in allocator.cell_slots(c))][:n_cells]
+        removed_slots, new_blocks = [], []
+        for c in picked:
+            slots, blocks = allocator.to_kv(c)
+            self.cache.remove_slots(slots)             # evict residents + delist (reloadable cache)
+            for b in blocks:
+                blk = block_manager.blocks[b]
+                blk.ref_count = 0; blk.hash = -1; blk.token_ids = []
+                block_manager.free_block_ids.append(b)            # back into the KV pool
+            removed_slots += slots; new_blocks += blocks
+        if picked:
+            heapq.heapify(block_manager.free_block_ids)                    # appended arbitrary ids -> restore heap
+        self.num_kvcache_blocks = allocator.kv_blocks
+        L = self.cfg["num_hidden_layers"]
+        self.cache.topk_per_layer = max(1, allocator.expert_slots // L)
+        self._switch_ms += (time.perf_counter() - _t0) * 1000       # 动态切换延迟
+        return removed_slots, new_blocks
+
+    # -- E2E 细粒度时间拆分 -----------------------------------------------------------------
+    def enable_breakdown(self) -> None:
+        """开启逐步 GPU 分段计时:每步把 forward 拆成 attention / expert_compute / miss_fetch /
+        prefetch_sync / other,按 prefill|decode|mixed 分桶累加;grow/shrink 的切换延迟单独计。"""
+        self.breakdown = True
+        self._time_model = True                 # CUDA event 计时整步 model forward
+        self.runtime.time_segments = True       # 打开 MoE 段 + attention 段
+        self._switch_ms = 0.0
+        keys = ("forward", "attention", "expert_compute", "miss_fetch", "prefetch_sync", "other")
+        self._bd = {ph: {"steps": 0, **{k: 0.0 for k in keys}} for ph in ("prefill", "decode", "mixed")}
+
+    def _accum_breakdown(self, is_prefill) -> None:
+        torch.cuda.synchronize()
+        segs = self.runtime.flush_segments()    # {attention, expert_compute, miss_fetch, prefetch_sync}
+        fwd = 0.0
+        ev = getattr(self, "_model_events", None)
+        if ev is not None:
+            fwd = ev[0].elapsed_time(ev[1])
+        ph = "mixed" if is_prefill is None else ("prefill" if is_prefill else "decode")
+        b = self._bd[ph]; b["steps"] += 1; b["forward"] += fwd
+        seg_keys = ("attention", "expert_compute", "miss_fetch", "prefetch_sync")
+        for k in seg_keys:
+            b[k] += segs.get(k, 0.0)
+        b["other"] += max(0.0, fwd - sum(segs.get(k, 0.0) for k in seg_keys))
+
+    # ==================== cyclic mini-batch 流水线 ====================
+    # 一个周期: prefill 打满 KV 聚一个 wave -> decode(边 decode 边把完成 seq 释放的 KV 变 expert
+    # cache 提命中) -> 本 wave 完成 reprefill_frac 的 batch 后 shrink 回 min-cap,重新 prefill。
+    # 三个方法: enable_cyclic(开启) / _cyclic_control(相位状态机) / _auto_grow_decode(decode 内 grow)。
+    def enable_cyclic(self, reprefill_frac: float = 0.4) -> None:
+        """开启 cyclic 流水线。引擎须从 min-cap 起步(= streaming 地板,构造时的 expert_cells)。
+        reprefill_frac: decode 完成本 wave 这个比例的 batch 后,shrink 回 min-cap 重新 prefill。"""
+        assert self.allocator is not None, "enable_cyclic requires unified_pager=True"
+        self.cyclic_on = True
+        self.scheduler.cyclic_on = True
+        self.auto_grow_on = True                              # decode 相位: 释放的 KV -> expert cache
+        self.target_expert_cells = self.allocator.C          # 无人为上限(实际由 running KV 需求封顶)
+        self.cyclic_min_cells = self.allocator.expert_cells  # 起步 cap = streaming 地板
+        self.cyclic_reprefill_frac = reprefill_frac
+        self.cyclic_phase = "prefill"
+        self.scheduler.cyclic_prefill_allowed = True
+        self.cyclic_wave_peak = 0
+        self._cap_peak_cells = self.allocator.expert_cells
+
+    def _cyclic_control(self, is_prefill, t_rel: float = 0.0) -> None:
+        """每步后运行的相位状态机(grow 本身由 _auto_grow_decode 在 decode 步做)。
+        prefill: wave 聚齐(有 running 且 prefill 已填满/waiting 清空) -> 切 decode。
+        decode:  本 wave 完成 reprefill_frac 的 batch 且仍有活干 -> shrink 回 min-cap -> 切 prefill。"""
+        sch = self.scheduler
+        running, waiting = len(sch.running), len(sch.waiting)
+        if self.cyclic_phase == "prefill":
+            if running > 0 and (is_prefill is False or waiting == 0):
+                self.cyclic_phase = "decode"                 # wave 聚齐,KV 打满 -> decode
+                self.cyclic_wave_peak = running
+                sch.cyclic_prefill_allowed = False
+                self.cyclic_events.append((t_rel, "decode", self.allocator.expert_cells, running))
+        else:  # decode
+            done_frac = (self.cyclic_wave_peak - running) / max(1, self.cyclic_wave_peak)
+            if waiting > 0 and done_frac >= self.cyclic_reprefill_frac:
+                self.cache.unpin_all()                       # shrink 会 evict expert(步间安全)
+                n = self.allocator.expert_cells - self.cyclic_min_cells
+                if n > 0:
+                    self.shrink_cap(n)                       # expert -> KV,给新 prefill wave 腾满 KV
+                self.cyclic_phase = "prefill"
+                sch.cyclic_prefill_allowed = True
+                self.cyclic_events.append((t_rel, "prefill", self.allocator.expert_cells, running))
+
+    def _auto_grow_decode(self) -> int:
+        """decode 步后: 把已完成 seq 释放的空闲 KV super-cell 翻成 expert slot 提命中,同时给每个
+        running seq 保留其完整剩余 KV 需求(不抢正在用的 KV -> 不触发抢占抖动)。同步 bump
+        topk_per_layer(每层驻留预算随 cap 涨)。metadata-only 零拷贝。返回本步 grow 的 cell 数。"""
+        allocator = self.allocator
+        if not self.auto_grow_on or allocator.expert_cells >= self.target_expert_cells:
+            return 0
+        block_manager = self.scheduler.block_manager
+        blocks_per_cell, block_size = allocator.blocks_per_cell, self.block_size
+        # 保留每个 running seq 的全部剩余 block 需求(它还会边生成边占 KV);只有 FINISHED seq 释放的 KV
+        # 才是真正可回收的。max_tokens 是长度上界 -> 保守,永不过度 grow。
+        headroom = sum(max(0, (s.num_prompt_tokens + s.max_tokens + block_size - 1) // block_size - len(s.block_table))
+                       for s in self.scheduler.running)
+        n = min(self.target_expert_cells - allocator.expert_cells, 
+                max(0, len(block_manager.free_block_ids) - headroom) // blocks_per_cell)
+        if n <= 0:
+            return 0
+        grown, _ = self.grow_cap(n)                          # 翻任意空闲 cell(可能拿到更少)
+        got = len(grown) // allocator.slots_per_cell
+        if got:
+            L = self.cfg["num_hidden_layers"]
+            self.cache.topk_per_layer = min(self.cache.num_slots // L, allocator.expert_slots // L)
+            self._cap_peak_cells = max(self._cap_peak_cells, allocator.expert_cells)
+        return got
 
     # -- per-step tensor prep (mirrors ModelRunner.prepare_{prefill,decode}) ---
     def _prepare_prefill(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
@@ -201,11 +448,6 @@ class OffloadEngine:
     @torch.inference_mode()
     def _step(self) -> "tuple[list[Sequence], bool | None, int, int]":
         seqs, is_prefill = self.scheduler.schedule()   # is_prefill=None -> mixed (chunked prefill) step
-        # PHASE-SWITCH Part 1: tell the MoE runtime whether this prefill step is the last before decode,
-        # so its last layers redirect the wrap-around prefetch to prewarm the decode top-k.
-        self.runtime.prefill_is_last = bool(is_prefill) and self.scheduler.prefill_is_last
-        if is_prefill is False and self.runtime.switch_p1:   # decode step: unpin the boundary prewarm
-            self.runtime.prefetcher.release_boundary()
         num_tokens = sum(s.num_scheduled_tokens for s in seqs)   # before postprocess resets it to 0
         if is_prefill is None:                          # mixed
             input_ids, positions = self._prepare_mixed(seqs)
@@ -232,6 +474,8 @@ class OffloadEngine:
         # tokens actually emitted this step: decode seqs + seqs that just COMPLETED prefill; a
         # partial-prefill chunk emits nothing.  (For exclusive decode this equals len(seqs).)
         produced = sum(seq.num_completion_tokens > b for seq, b in zip(seqs, before))
+        if self.breakdown:
+            self._accum_breakdown(is_prefill)
         return seqs, is_prefill, num_tokens, produced
 
     # -- load sampling ------------------------------------------------------
@@ -250,22 +494,6 @@ class OffloadEngine:
         return kv_util, demand_blocks / total_blocks
 
     # -- run a batch, return per-request timings + system throughput -------
-    def make_controller(self, ctx: int, gen: int, calib: str, **kwargs):
-        """Built-in: attach an online CapController to this harness (lazily imported so the engine has
-        no hard planner dependency).  Uses the harness's live cap (cache capacity) + KV pool size, so
-        any experiment can opt in with two lines: ctrl = h.make_controller(...); h.run_batch(..., controller=ctrl)."""
-        from nanovllm.planner import CapController
-        return CapController(calib, current_cap=self.cache.capacity, ctx_len=ctx, gen_len=gen,
-                             total_kv_blocks=self.num_kvcache_blocks, **kwargs)
-
-    def make_two_knob_controller(self, ctx: int, gen: int, calib: str, **kwargs):
-        """Built-in: attach the num_slots + window_layers TwoKnobController, wired to this harness's
-        real flat-pool size and DERIVED empty-pool KV capacity (portable across GPUs)."""
-        from nanovllm.planner import TwoKnobController
-        return TwoKnobController(calib, current_num_slots=self.num_slots,
-                                 kv_total_blocks=self.kv_total_blocks,
-                                 ctx_len=ctx, gen_len=gen, **kwargs)
-
     def run_batch(self, prompts: "list[list[int]]", max_tokens: int, measure_coverage: bool = False,
                   sample_interval: float = 1.0, rate: float | None = None, seed: int = 0,
                   step_log: bool = False, rate_schedule: "list[tuple[float, float]] | None" = None,
@@ -391,6 +619,10 @@ class OffloadEngine:
                 if seq.is_finished:
                     finish[seq.seq_id] = now
                     completions[seq.seq_id] = list(seq.completion_token_ids)
+            if self.auto_grow_on and is_prefill is False:
+                self._auto_grow_decode()               # decode 中途: 已释放的 KV -> expert cache 提命中
+            if self.cyclic_on:
+                self._cyclic_control(is_prefill, now - start_time)   # 相位状态机 prefill<->decode
             admit_due(now)                             # bring in any newly-arrived requests
             if now >= next_sample:                     # sample load ~every sample_interval seconds
                 kv_util, demand_util = self._sample_load(max_tokens)

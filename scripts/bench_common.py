@@ -40,6 +40,29 @@ def summarize(result: dict) -> dict:
         "waves": waves,                          # prefill->decode phase switches (only if step_log=True)
         "decode_tp": result["decode_tp"],       # decode-phase tokens/s (isolates decode)
         "e2e_tp": result["e2e_tp"],             # end-to-end tokens/s (total gen / makespan)
+        **decode_step_stats(steps),             # exp-A: d(B), hit rate, misses per decode step
+    }
+
+
+def decode_step_stats(steps: "list[dict]", num_layers: int = 48) -> dict:
+    """Aggregate the DECODE-ONLY rows of a step log (exp-A: working set vs cache).
+
+    `needed` in a step row is summed over layers, so needed/num_layers is d(B) -- the number of
+    UNIQUE experts one layer routes to in one step (the per-layer expert working set).  `hits` is
+    how many of those were already resident, `swaps` the CPU->GPU loads the step had to issue."""
+    dec = [row for row in steps if row.get("phase") == "decode"]
+    if not dec:
+        return {"dec_steps": 0}
+    needed = sum(row["needed"] for row in dec)
+    hits = sum(row["hits"] for row in dec)
+    return {
+        "dec_steps": len(dec),
+        "dec_batch": statistics.mean(row["batch"] for row in dec),          # actual B during decode
+        "dec_batch_max": max(row["batch"] for row in dec),
+        "dec_dB": needed / len(dec) / num_layers,                            # unique experts per layer per step
+        "dec_hit_rate": (hits / needed) if needed else float("nan"),
+        "dec_swaps_step": statistics.mean(row["swaps"] for row in dec),      # PCIe expert loads per step
+        "dec_kv_used_max": max(row["kv_used"] for row in dec),
     }
 
 

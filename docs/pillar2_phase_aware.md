@@ -28,6 +28,21 @@
 - **streaming 有 cap floor**:窗口需 `depth×E ≈ 2×128 = 256` slot 常驻;cap=4(192 slot)装不下 → streaming 反而 **+9% 更慢**;cap≥8(384 slot)才兑现 **−35%**(prefill_s / TTFT)。
 - 含义:**prefill/TTFT 想要 cap(≥floor),decode/吞吐想要 cap↔KV 平衡** → 两个相位对 HBM 的最优分配**对立** → 静态划分次优 → 需要相位化 / 动态划分。图:[figures/cap_kv_ttft.png](figures/cap_kv_ttft.png)。
 
+**约束下的真实权衡曲线(固定总 HBM,auto-KV:cap↑→KV↓;固定过载 nreq=200 同构;`bench_serving --kv auto`).**
+上面的面是 cap、KV 独立扫的偏导;真正的权衡是**固定预算沿 cap↔KV 对角切**。固定过载下:
+
+| cap | KV blk | **dec_tp** | e2e | makespan | TTFT |
+|---|---|---|---|---|---|
+| 8 | 546 | 111 | 80 | 156 | 23.8 |
+| 12 | 471 | 121 | 87 | 145 | 27.7 |
+| **14** | 435 | **131** | **92** | **137** | 30.2 |
+| 16 | 399 | 122 | 87 | 144 | 31.5 |
+| 20 | 326 | 118 | 85 | 147 | 39.7 |
+
+- **吞吐是干净的倒 U,峰值 cap=14**:cap<14 decode **miss-bound**(cap 越大越好);cap>14 **concurrency-bound**(KV 越大越好)。
+- **前提是过载**:nreq=96(不过载,低 cap 端 KV 白给)时是单调升;必须**固定负载 + 全程过载**才有可比性和倒 U。
+- **不同指标最优点不同**:TTFT 单调升(24→40s,要**小 cap 大 KV**,admission 快);吞吐/makespan 峰在 **cap=14**;jct/p99 在 cap=16。**这就把"prefill(要 TTFT)vs decode(要吞吐)想要不同 cap"量化了 → 动态划分的收益 = 两个最优点之间的距离。** 图:[figures/cap_kv_constrained.png](figures/cap_kv_constrained.png)。
+
 ---
 
 ## 2. 相位化执行:streaming prefill + topk decode

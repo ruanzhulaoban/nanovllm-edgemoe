@@ -17,6 +17,8 @@ def store_kvcache_kernel(
     k_cache_ptr,
     v_cache_ptr,
     slot_mapping_ptr,
+    block_stride,      # element stride of the num_blocks dim = k_cache.stride(0) (LAYOUT-AGNOSTIC)
+    block_size,
     D: tl.constexpr,
 ):
     idx = tl.program_id(0)
@@ -26,7 +28,12 @@ def store_kvcache_kernel(
     value_offsets = idx * value_stride + tl.arange(0, D)
     key = tl.load(key_ptr + key_offsets)
     value = tl.load(value_ptr + value_offsets)
-    cache_offsets = slot * D + tl.arange(0, D)
+    # slot = block_id*block_size + pos; the block's start is block_id*block_stride (NOT block_id*block_size*D)
+    # so this works for BOTH the contiguous ([nb,bs,H,hd], stride0=bs*D) and the block-contiguous
+    # ([nb,2,L,bs,H,hd] view, stride0=2*L*bs*D) layouts. int64 avoids overflow at large block_stride.
+    block_id = (slot // block_size).to(tl.int64)
+    pos = slot % block_size
+    cache_offsets = block_id * block_stride + pos * D + tl.arange(0, D)
     tl.store(k_cache_ptr + cache_offsets, key)
     tl.store(v_cache_ptr + cache_offsets, value)
 
@@ -34,11 +41,14 @@ def store_kvcache_kernel(
 def store_kvcache(key: torch.Tensor, value: torch.Tensor, k_cache: torch.Tensor, v_cache: torch.Tensor, slot_mapping: torch.Tensor):
     N, num_heads, head_dim = key.shape
     D = num_heads * head_dim
+    block_size = k_cache.shape[1]
+    block_stride = k_cache.stride(0)            # num_blocks-dim element stride (contig: bs*D; block-contig: 2*L*bs*D)
     assert key.stride(-1) == 1 and value.stride(-1) == 1
     assert key.stride(1) == head_dim and value.stride(1) == head_dim
-    assert k_cache.stride(1) == D and v_cache.stride(1) == D
-    assert slot_mapping.numel() == N
-    store_kvcache_kernel[(N,)](key, key.stride(0), value, value.stride(0), k_cache, v_cache, slot_mapping, D)
+    assert k_cache.stride(1) == D and v_cache.stride(1) == D      # per-(block,pos) [H,hd] contiguous
+    assert v_cache.stride(0) == block_stride and slot_mapping.numel() == N
+    store_kvcache_kernel[(N,)](key, key.stride(0), value, value.stride(0), k_cache, v_cache,
+                               slot_mapping, block_stride, block_size, D)
 
 
 class Attention(nn.Module):
@@ -59,6 +69,9 @@ class Attention(nn.Module):
 
     def forward(self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor):
         context = get_context()
+        from nanovllm.engine.expert_offload import get_active_runtime   # lazy: avoid import cycle
+        _rt = get_active_runtime()
+        _seg = _rt.seg_start() if _rt is not None else None             # time the whole Attention (store+flash)
         k_cache, v_cache = self.k_cache, self.v_cache
         if k_cache.numel() and v_cache.numel():
             store_kvcache(k, v, k_cache, v_cache, context.slot_mapping)
@@ -81,6 +94,8 @@ class Attention(nn.Module):
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else:    # decode
             o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables, 
+                                        cache_seqlens=context.context_lens, block_table=context.block_tables,
                                         softmax_scale=self.scale, causal=True)
+        if _rt is not None:
+            _rt.seg_end("attention", _seg)
         return o

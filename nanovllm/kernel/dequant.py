@@ -77,7 +77,7 @@ def _dequant_int4_kernel(packed_ptr, scale_ptr, dst_ptr, C, num_groups,
 
 @triton.jit
 def _dequant_fp8_gateup_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr,
-                               ROWS, HALF, C, BLOCK: tl.constexpr):
+                               ROWS, HALF, C, dst_slot_stride, dst_row_stride, BLOCK: tl.constexpr):
     expert = tl.program_id(0)
     row = tl.program_id(1)
     slot = tl.load(slots_ptr + expert)
@@ -88,12 +88,15 @@ def _dequant_fp8_gateup_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr,
     src_off = (expert * ROWS + row) * C + col          # staging [E, ROWS, C] contiguous
     idx = tl.load(src_ptr + src_off, mask=mask, other=0).to(tl.int32)
     val = tl.load(lut_ptr + idx, mask=mask) * scale
-    dst_off = (slot * ROWS + row) * C + col            # pool [num_slots, ROWS, C]
+    # STRIDE-AWARE: contiguous pool -> slot_stride=ROWS*C, row_stride=C (== old); unified as_strided pool
+    # -> slot_stride=slot_numel (=3*I*H), row_stride=H.  int64: slot*slot_numel overflows int32.
+    dst_off = slot.to(tl.int64) * dst_slot_stride + row * dst_row_stride + col
     tl.store(dst_ptr + dst_off, val, mask=mask)
 
 
 @triton.jit
-def _dequant_fp8_down_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr, ROWS, C, BLOCK: tl.constexpr):
+def _dequant_fp8_down_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr, ROWS, C,
+                             dst_slot_stride, dst_row_stride, BLOCK: tl.constexpr):
     expert = tl.program_id(0)
     row = tl.program_id(1)
     slot = tl.load(slots_ptr + expert)
@@ -102,7 +105,8 @@ def _dequant_fp8_down_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr, RO
     mask = col < C
     idx = tl.load(src_ptr + (expert * ROWS + row) * C + col, mask=mask, other=0).to(tl.int32)
     val = tl.load(lut_ptr + idx, mask=mask) * scale
-    tl.store(dst_ptr + (slot * ROWS + row) * C + col, val, mask=mask)
+    dst_off = slot.to(tl.int64) * dst_slot_stride + row * dst_row_stride + col
+    tl.store(dst_ptr + dst_off, val, mask=mask)
 
 
 def dequant_fp8_layer(staging_gate_up: torch.Tensor, scale_gate_up: torch.Tensor,
@@ -110,15 +114,19 @@ def dequant_fp8_layer(staging_gate_up: torch.Tensor, scale_gate_up: torch.Tensor
                       dst_gate_up: torch.Tensor, dst_down: torch.Tensor) -> None:
     """Dequant a whole layer's fp8 staging into the pool, scattering expert e -> slot[e], in 2 kernels.
     staging_gate_up [E, 2I, H] fp8, scale_gate_up [E, 2] (gate,up); staging_down [E, H, I] fp8,
-    scale_down [E]; slots [E] int; dst_* the bf16 pools [num_slots, ...] (contiguous rows)."""
+    scale_down [E]; slots [E] int; dst_* the bf16 pools [num_slots, ...] -- may be STRIDED (unified-pager
+    as_strided arena views), so we scatter using their real strides, not an assumed contiguous layout."""
+    assert dst_gate_up.stride(-1) == 1 and dst_down.stride(-1) == 1, "pool last dim must be contiguous"
     E, rows_gu, C_gu = staging_gate_up.shape
     lut = _lut(staging_gate_up.device)
     _dequant_fp8_gateup_kernel[(E, rows_gu)](staging_gate_up.view(torch.uint8), lut, dst_gate_up,
                                              scale_gate_up, slots, rows_gu, rows_gu // 2, C_gu,
+                                             dst_gate_up.stride(0), dst_gate_up.stride(1),
                                              BLOCK=triton.next_power_of_2(C_gu))
     _, rows_dn, C_dn = staging_down.shape
     _dequant_fp8_down_kernel[(E, rows_dn)](staging_down.view(torch.uint8), lut, dst_down,
                                            scale_down, slots, rows_dn, C_dn,
+                                           dst_down.stride(0), dst_down.stride(1),
                                            BLOCK=triton.next_power_of_2(C_dn))
 
 

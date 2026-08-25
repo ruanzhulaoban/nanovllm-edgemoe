@@ -155,9 +155,9 @@ class ExpertStore:
     def bytes_per_expert(self) -> int:
         num_elems = 2 * self.moe_inter * self.hidden + self.hidden * self.moe_inter
         if self.quant == "int4":                         # 0.5 byte/elem packed + tiny group-scale grid
-            gs = INT4_GROUP_SIZE
-            scale_bytes = (2 * self.moe_inter * (self.hidden // gs)
-                           + self.hidden * (self.moe_inter // gs)) * 4
+            group_size = INT4_GROUP_SIZE
+            scale_bytes = (2 * self.moe_inter * (self.hidden // group_size)
+                           + self.hidden * (self.moe_inter // group_size)) * 4
             return num_elems // 2 + scale_bytes
         elem_size = 1 if self.quant == "fp8" else torch.tensor([], dtype=self.dtype).element_size()
         return num_elems * elem_size
@@ -175,10 +175,10 @@ class ExpertStore:
         gate_up = torch.empty(E, 2 * I, packed_cols, dtype=quant_dtype)
         down = torch.empty(E, H, down_cols, dtype=quant_dtype)
         if self.quant == "int4":
-            gs = INT4_GROUP_SIZE
-            gate_scale = torch.empty(E, I, H // gs, dtype=torch.float32)
-            up_scale = torch.empty(E, I, H // gs, dtype=torch.float32)
-            down_scale = torch.empty(E, H, I // gs, dtype=torch.float32)
+            group_size = INT4_GROUP_SIZE
+            gate_scale = torch.empty(E, I, H // group_size, dtype=torch.float32)
+            up_scale = torch.empty(E, I, H // group_size, dtype=torch.float32)
+            down_scale = torch.empty(E, H, I // group_size, dtype=torch.float32)
         elif self.quant == "fp8":
             gate_scale = torch.empty(E, dtype=torch.float32)
             up_scale = torch.empty(E, dtype=torch.float32)
@@ -313,13 +313,18 @@ class Prefetcher:
     """
 
     def __init__(self, cache: "ExpertCacheManager", enabled: bool = False, prefetch_k: int = 96,
-                 depth: int = 2, num_layers: int | None = None, full_layer: bool = False) -> None:
+                 depth: int = 2, num_layers: int | None = None, full_layer: bool = False,
+                 decode_prefetch_n: int = 0) -> None:
         self.cache = cache                        # ExpertCacheManager (needs admit(); not the legacy cache)
         self.enabled = enabled
         # True: prefetch the WHOLE next layer (all experts, no prediction, zero miss = layer-wise
         # streaming).  False: predictive top-k prefetch of `prefetch_k` experts (decode-style).
         self.full_layer = full_layer
         self.prefetch_k = prefetch_k              # experts to prefetch per layer (predictive mode only)
+        # decode 阶段预取: 预取下一层最热 N 个 expert(0=关,不改变旧行为)。实取 min(N, 每层驻留预算
+        # topk_per_layer)——预取超过驻留预算的会被立即驱逐,是浪费。按 layer_popularity 热度选,靠相邻
+        # token 路由相似(上一 token 的热度预测本 token)-> 降同步 miss 量,不追求零 miss。
+        self.decode_prefetch_n = decode_prefetch_n
         # how many layers AHEAD to prefetch (= window_layers).  Prefetching layer L+depth while at
         # layer L gives its DMA `depth` layers of compute+attention to overlap -- depth=1 only overlaps
         # one layer's (short) attention, too little to hide a layer's ~86-expert fetch.
@@ -327,11 +332,6 @@ class Prefetcher:
         self.num_layers = num_layers
         self.layer_popularity: dict[int, dict[int, int]] = {}   # layer -> {expert: cumulative tokens}
         self._prefetched_for: dict[int, set[int]] = {}          # layer -> experts we prefetched for it
-        # PHASE-SWITCH Part 1: per-layer decode hotness (top-k experts a layer routes to during decode),
-        # built from routing during decode steps / warmup and preserved across the prefill phase, so the
-        # prefill->decode boundary prefetch knows WHICH experts to prewarm (not random).
-        self._decode_hot: dict[int, list[int]] = {}   # layer -> top-cap decode experts (hotness)
-        self._boundary_pinned: list[int] = []         # slots pinned by boundary prewarm (unpinned at decode start)
         # metrics
         self.prefetched = 0                       # experts prefetched (speculative DMAs issued)
         self.prefetch_useful = 0                  # of those, how many the layer then actually needed
@@ -398,35 +398,27 @@ class Prefetcher:
         for layer_id in targets:
             self.prefetch(layer_id)
 
-    # -- PHASE-SWITCH Part 1: prefill->decode boundary prefetch -------------------------------------
-    # The decode-hotness table (`_decode_hot`) is built from routing during decode steps (incl. warmup);
-    # at the LAST prefill step's final `depth` layers, the (otherwise wasted) wrap-around streaming
-    # prefetch is redirected to pull the decode top-k INTO the freeing streaming slots, overlapping the
-    # decode-set warm with the last prefill layers' (heavy) compute -- so decode starts already warm.
-    def record_decode(self, layer_id: int, counts: "dict[int, int]", cap: int) -> None:
-        """Remember `layer_id`'s `cap` hottest decode experts (routing histogram) for later prewarming."""
-        hot = sorted(counts.items(), key=lambda kv: -kv[1])[:cap]
-        self._decode_hot[layer_id] = [expert_id for expert_id, _ in hot]
-
-    def boundary_prefetch_decode(self, start_layer: int, count: int) -> None:
-        """Admit + PIN the predicted top-k decode experts for layers [start_layer, start_layer+count) on
-        the swap stream (no sync -- overlaps the current prefill layer's compute; synced at step end).
-        PINNING is essential: the prefill step is still LAYER_STREAMING, so an unpinned prewarm would be
-        evicted (oldest-layer) by the next boundary admit / the last streaming layer.  release_boundary()
-        unpins them at decode start so ALL_LAYER_TOPK can manage them normally."""
-        end = min(start_layer + count, self.num_layers if self.num_layers is not None else start_layer + count)
-        for layer_id in range(start_layer, end):
-            for expert_id in self._decode_hot.get(layer_id, ()):
-                slot, _ = self.cache.admit(layer_id, expert_id)
-                self.cache.pin(slot)
-                self._boundary_pinned.append(slot)
-                self.prefetched += 1
-
-    def release_boundary(self) -> None:
-        """Unpin every boundary-prewarmed slot (called at the first decode step after the switch)."""
-        for slot in self._boundary_pinned:
-            self.cache.unpin(slot)
-        self._boundary_pinned.clear()
+    def prefetch_ahead_decode(self, current_layer: int) -> None:
+        """decode 版预取管线: 和 prefetch_ahead 一样保持 depth 层前瞻并 wrap,但每层只预取按热度
+        (layer_popularity)选的最热 min(N, 每层驻留预算 topk_per_layer) 个 expert(N=decode_prefetch_n),
+        predictive top-N,DMA on swap stream 不 sync。相邻 token 路由相似 -> 上一 token 的热度可预测本
+        token,降同步 miss 量(非零 miss)。无热度历史(第一个 token)时 predict 返回空 -> 不预取。"""
+        if not self.enabled or self.num_layers is None or self.decode_prefetch_n <= 0:
+            return
+        k = min(self.decode_prefetch_n, self.cache.topk_per_layer)
+        if k <= 0:
+            return
+        if current_layer == 0:
+            targets = [d % self.num_layers for d in range(1, self.depth + 1)]
+        else:
+            targets = [(current_layer + self.depth) % self.num_layers]
+        for layer_id in targets:
+            prefetched: set[int] = set()
+            for expert_id in self.predict(layer_id, k):        # 最热 k 个(按累积路由热度)
+                self.cache.admit(layer_id, expert_id)          # mapping + DMA on swap stream (no sync)
+                prefetched.add(expert_id)
+            self._prefetched_for[layer_id] = prefetched
+            self.prefetched += len(prefetched)
 
     def reset_stats(self) -> None:
         self.prefetched = self.prefetch_useful = self.prefetch_demand = 0
@@ -437,6 +429,19 @@ class Prefetcher:
 
 
 # ----------------------------------------------------------------------------- runtime + experts
+
+
+# Module-level handle to the current runtime so the Attention layer (which doesn't hold a runtime ref)
+# can add an "attention" segment to the same per-segment timer used inside the MoE forward.  Single
+# runtime per process, so this is unambiguous.
+_ACTIVE_RUNTIME = None
+
+def set_active_runtime(rt) -> None:
+    global _ACTIVE_RUNTIME
+    _ACTIVE_RUNTIME = rt
+
+def get_active_runtime():
+    return _ACTIVE_RUNTIME
 
 
 class MoERuntime:
@@ -455,12 +460,6 @@ class MoERuntime:
         # eviction policy (prefill -> LAYER_STREAMING, decode -> ALL_LAYER_TOPK).  Default False keeps
         # a single ALL_LAYER_TOPK policy, reproducing the old per-layer cache byte-for-byte.
         self.phase_aware_policy: bool = False
-        # PHASE-SWITCH Part 1 knobs (default OFF -> unchanged). switch_p1: prefill->decode boundary
-        # prefetch (prewarm decode top-k in the last prefill layers). prefill_is_last: engine sets this
-        # each step to True when the scheduler signals the current prefill step is the last before decode.
-        # (Part 2 -- fewer/larger prefill waves -- lives on the Scheduler: scheduler.switch_p2.)
-        self.switch_p1: bool = False
-        self.prefill_is_last: bool = False
         # None -> per-expert loop (default).  int C / bucket-list -> capacity-capped grouped GEMM for
         # hit experts.  "auto" -> C adapts per layer to the token distribution (p90) AND only groups
         # when tokens/expert is small enough that the loop is launch-bound; above `grouped_max_capacity`
@@ -470,6 +469,7 @@ class MoERuntime:
         # A HARDWARE property (~GEMM efficiency knee), not a workload one -- retune per GPU, not per batch.
         self.grouped_max_capacity: int = 448
         self.coverage: list[int] | None = None
+        self.coverage_by_layer: "dict[int, list[int]] | None" = None   # decode 每层 working set(诊断问题3)
         # cumulative count of (layer, step) expert working-set sizes -- summed across every layer
         # of every forward.  A per-step delta gives that step's total "needed" experts, which paired
         # with the swap-count delta measures hit(cap, W) directly.  Cheap; always on.
@@ -483,6 +483,7 @@ class MoERuntime:
         # sync inside, so fetch-waits never leak in).  flush_segments() returns {name: ms}.
         self.time_segments: bool = False
         self._seg_events: list = []
+        set_active_runtime(self)                # so Attention.forward can time an "attention" segment
 
     def seg_start(self):
         """Record a CUDA start event on the current (compute) stream; returns it, or None if timing off."""
@@ -548,14 +549,14 @@ class OffloadedExperts(nn.Module):
 
     def _bucket_bmm(self, mask: "torch.Tensor", col_base: int, bucket: int, num_groups: int,
                     group_rank: "torch.Tensor", within: "torch.Tensor", token: "torch.Tensor",
-                    kpos: "torch.Tensor", gate_up_all: "torch.Tensor", down_all: "torch.Tensor",
+                    k_pos: "torch.Tensor", gate_up_all: "torch.Tensor", down_all: "torch.Tensor",
                     hidden: "torch.Tensor", top_k_weights: "torch.Tensor", final: "torch.Tensor") -> None:
         """One bucket: tokens whose within-expert index is in [col_base, col_base+bucket) go through a
         single [W, bucket, hidden] bmm reusing the ONCE-gathered weights (`gate_up_all`/`down_all`);
         experts with no token in this window just get zero-padded rows (output ignored)."""
         group_row = group_rank[mask]                                  # 0..W-1 (all experts, no re-gather)
         bucket_col = within[mask] - col_base                          # 0..bucket-1
-        token_idx, k_pos = token[mask], kpos[mask]
+        token_idx, k_pos = token[mask], k_pos[mask]
         padded = torch.zeros(num_groups, bucket, hidden.shape[1], dtype=hidden.dtype, device=hidden.device)
         padded[group_row, bucket_col] = hidden[token_idx]
         fused = torch.bmm(padded, gate_up_all.transpose(1, 2))       # [W, bucket, 2I] -- shared weights
@@ -567,7 +568,7 @@ class OffloadedExperts(nn.Module):
     def _grouped_emit_capped(self, hits: "list[int]", cache: "ExpertCacheManager",
                              layer: int, hidden: "torch.Tensor",
                              flat: "torch.Tensor", order: "torch.Tensor", sorted_tok: "torch.Tensor",
-                             sorted_kpos: "torch.Tensor", top_k_weights: "torch.Tensor",
+                             sorted_k_pos: "torch.Tensor", top_k_weights: "torch.Tensor",
                              final: "torch.Tensor", buckets: "int | list[int]") -> None:
         """Compute the RESIDENT (hit) experts with a WINDOWED capacity-bucketed grouped GEMM.  Instead
         of padding every expert to one big capacity, split each expert's tokens into windows sized by
@@ -591,7 +592,7 @@ class OffloadedExperts(nn.Module):
         group_start[1:] = group_counts.cumsum(0)[:-1]
         within = torch.arange(hit_pos.numel(), device=device) - group_start[group_rank]
         token = sorted_tok[hit_pos]
-        kpos = sorted_kpos[hit_pos]
+        k_pos = sorted_k_pos[hit_pos]
         slots_all = torch.tensor([cache.slot_of(layer, int(expert_id)) for expert_id in unique_experts.tolist()],
                                  device=device)
         gate_up_all, down_all = cache.weights_batch(slots_all)        # gather weights ONCE, reuse per bucket
@@ -601,19 +602,19 @@ class OffloadedExperts(nn.Module):
             mask = (within >= offset) & (within < offset + bucket)
             if bool(mask.any()):
                 self._bucket_bmm(mask, offset, bucket, num_groups, group_rank, within,
-                                 token, kpos, gate_up_all, down_all, hidden, top_k_weights, final)
+                                 token, k_pos, gate_up_all, down_all, hidden, top_k_weights, final)
             offset += bucket
 
         tail = within >= offset                                       # beyond sum(buckets) -> per-expert loop
         if bool(tail.any()):
-            tail_rank, tail_token, tail_kpos = group_rank[tail], token[tail], kpos[tail]
+            tail_rank, tail_token, tail_k_pos = group_rank[tail], token[tail], k_pos[tail]
             unique_expert_list = unique_experts.tolist()
             for group_index in torch.unique(tail_rank).tolist():
                 group_mask = tail_rank == group_index
                 gate_up, down = cache.weights(cache.slot_of(layer, unique_expert_list[group_index]))
-                overflow_token, overflow_kpos = tail_token[group_mask], tail_kpos[group_mask]
+                overflow_token, overflow_k_pos = tail_token[group_mask], tail_k_pos[group_mask]
                 overflow_out = self._expert_mlp(hidden[overflow_token], gate_up, down)
-                weighted = overflow_out * top_k_weights[overflow_token, overflow_kpos].unsqueeze(-1)
+                weighted = overflow_out * top_k_weights[overflow_token, overflow_k_pos].unsqueeze(-1)
                 final.index_add_(0, overflow_token, weighted.to(final.dtype))
 
     def forward(self, hidden_states: "torch.Tensor", top_k_index: "torch.Tensor",
@@ -627,11 +628,11 @@ class OffloadedExperts(nn.Module):
         if self.runtime.phase_aware_policy and hasattr(cache, "set_policy_for_phase"):
             cache.set_policy_for_phase(is_prefill)
         prefetcher = self.runtime.prefetcher
-        prefetch_on = bool(prefetcher is not None and prefetcher.enabled and is_prefill)
-        # PHASE-SWITCH Part 1: on EXCLUSIVE decode steps (is_prefill is False), record per-layer decode
-        # hotness so a later prefill->decode boundary can prewarm the right experts.  Recording is cheap
-        # (a dict write); gated on switch_p1 so the knob-off path is unchanged.
-        record_decode_on = bool(prefetcher is not None and self.runtime.switch_p1 and is_prefill is False)
+        prefill_prefetch_on = bool(prefetcher is not None and prefetcher.enabled and is_prefill)
+        # decode 预取: 同样开启预取流水线,但预取下一层最热 min(N, 驻留预算) 个(见 prefetch_ahead_decode)
+        decode_prefetch_on = bool(prefetcher is not None and prefetcher.enabled and not is_prefill
+                                  and prefetcher.decode_prefetch_n > 0)
+        prefetch_on = prefill_prefetch_on or decode_prefetch_on
 
         # routing histogram (one GPU->CPU sync) -> the experts this step needs
         top_k = top_k_index.shape[1]
@@ -641,6 +642,8 @@ class OffloadedExperts(nn.Module):
         self.runtime.needed_total += len(needed)          # for per-step hit(cap,W) measurement
         if self.runtime.coverage is not None:
             self.runtime.coverage.append(len(needed))     # unique experts this layer routed to
+        if self.runtime.coverage_by_layer is not None and not is_prefill:   # decode 每层 working set
+            self.runtime.coverage_by_layer.setdefault(layer, []).append(len(needed))
         if prefetch_on:
             prefetcher.account(layer, needed)             # score the prefetch we issued for THIS layer
         if not needed:
@@ -649,7 +652,7 @@ class OffloadedExperts(nn.Module):
         # group each expert's tokens into a contiguous slice via one argsort (no per-expert sync)
         order = torch.argsort(flat)
         sorted_tok = torch.div(order, top_k, rounding_mode="floor")   # flat pos -> token row
-        sorted_kpos = order - sorted_tok * top_k                      # flat pos -> k column
+        sorted_k_pos = order - sorted_tok * top_k                      # flat pos -> k column
         tok_slice, running_offset = {}, 0
         for expert_id in needed:
             tok_slice[expert_id] = (running_offset, running_offset + counts[expert_id])
@@ -657,7 +660,7 @@ class OffloadedExperts(nn.Module):
 
         def emit(expert_id: int, gate_up: "torch.Tensor", down: "torch.Tensor") -> None:
             start, end = tok_slice[expert_id]
-            token_idx, k_pos = sorted_tok[start:end], sorted_kpos[start:end]
+            token_idx, k_pos = sorted_tok[start:end], sorted_k_pos[start:end]
             expert_out = self._expert_mlp(hidden_states[token_idx], gate_up, down)
             weight = top_k_weights[token_idx, k_pos].unsqueeze(-1)
             final.index_add_(0, token_idx, (expert_out * weight).to(final.dtype))
@@ -686,7 +689,7 @@ class OffloadedExperts(nn.Module):
             seg = self.runtime.seg_start()            # SEG 3a: hit-expert compute (GEMMs only, no sync)
             if capacity is not None:
                 self._grouped_emit_capped(hits, cache, layer, hidden_states, flat, order,
-                                          sorted_tok, sorted_kpos, top_k_weights, final, capacity)
+                                          sorted_tok, sorted_k_pos, top_k_weights, final, capacity)
             else:
                 for expert_id in hits:
                     emit(expert_id, *cache.weights(cache.slot_of(layer, expert_id)))
@@ -705,27 +708,13 @@ class OffloadedExperts(nn.Module):
             self.runtime.seg_end("expert_compute", seg)
             cache.unpin(slot)
 
-        # record this layer's routing and speculatively prefetch the NEXT layer's predicted experts
-        # (DMA on the swap stream, no sync) so they overlap the next layer's attention/norm compute.
+        # record this layer's routing and speculatively prefetch the NEXT layer (full-layer streaming,
+        # DMA on the swap stream, no sync) so it overlaps the next layer's attention/norm compute.
         if prefetch_on:
             prefetcher.record(layer, {expert_id: counts[expert_id] for expert_id in needed})
-            # PHASE-SWITCH Part 1: at the LAST prefill step's final `depth` layers, the prefetch-ahead
-            # would wrap to layers 0..depth-1 (wasted, since prefill is ending).  Redirect it to prewarm
-            # the decode top-k for a chunk of layers instead -- overlapping THIS prefill layer's compute.
-            depth = prefetcher.depth
-            num_layers = prefetcher.num_layers or 0
-            if self.runtime.switch_p1 and self.runtime.prefill_is_last and layer >= num_layers - depth:
-                # prewarm only what fits BEYOND the streaming window (depth layers must stay resident for
-                # the last prefill layers' own compute), split across the depth boundary layers.
-                free_experts = max(0, cache.num_slots - depth * self.num_experts)
-                total_layers = free_experts // max(1, cache.topk_per_layer)          # decode layers we can pin
-                chunk = max(1, total_layers // max(1, depth))                        # layers per boundary layer
-                slot = layer - (num_layers - depth)                                  # 0, 1, ..., depth-1
-                prefetcher.boundary_prefetch_decode(slot * chunk, chunk)
+            if prefill_prefetch_on:
+                prefetcher.prefetch_ahead(layer)          # prefill: 整层流式(全取,zero miss)
             else:
-                prefetcher.prefetch_ahead(layer)      # normal streaming wrap
-        elif record_decode_on:                        # decode: record hotness for the next boundary prewarm
-            prefetcher.record_decode(layer, {expert_id: counts[expert_id] for expert_id in needed},
-                                     cache.topk_per_layer)
+                prefetcher.prefetch_ahead_decode(layer)   # decode: 最热 min(N, 驻留预算) 个
 
         return final

@@ -1,4 +1,4 @@
-from collections import deque
+import heapq
 import xxhash
 import numpy as np
 
@@ -29,7 +29,10 @@ class BlockManager:
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
-        self.free_block_ids: deque[int] = deque(range(num_blocks))
+        # min-heap of free block ids: always allocate the SMALLEST free block so occupancy stays packed in
+        # the low id range -> high-id super-cells go fully empty -> the per-cell pager can flip them to
+        # expert (else occupancy is a sliding window and no whole cell is ever free -> grow starves).
+        self.free_block_ids: list[int] = list(range(num_blocks))
         self.used_block_ids: set[int] = set()
 
     @classmethod
@@ -41,7 +44,7 @@ class BlockManager:
         return h.intdigest()
 
     def _allocate_block(self) -> int:
-        block_id = self.free_block_ids.popleft()
+        block_id = heapq.heappop(self.free_block_ids)
         block = self.blocks[block_id]
         assert block.ref_count == 0
         if block.hash != -1 and self.hash_to_block_id.get(block.hash) == block_id:
@@ -53,7 +56,7 @@ class BlockManager:
     def _deallocate_block(self, block_id: int):
         assert self.blocks[block_id].ref_count == 0
         self.used_block_ids.remove(block_id)
-        self.free_block_ids.append(block_id)
+        heapq.heappush(self.free_block_ids, block_id)
 
     def can_allocate(self, seq: Sequence) -> int:
         h = -1
@@ -84,7 +87,8 @@ class BlockManager:
                 block.ref_count += 1
             else:
                 block.ref_count = 1
-                self.free_block_ids.remove(block_id)
+                self.free_block_ids.remove(block_id)        # prefix-cache hit path (rare); restore heap
+                heapq.heapify(self.free_block_ids)
                 self.used_block_ids.add(block_id)
             seq.block_table.append(block_id)
         for i in range(num_cached_blocks, seq.num_blocks):

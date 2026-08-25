@@ -20,13 +20,16 @@ class Scheduler:
         # prefill chunk, bounded by max_num_batched_tokens (and optional long_prefill_token_threshold).
         self.chunked_prefill = getattr(config, "chunked_prefill", False)
         self.long_prefill_token_threshold = getattr(config, "long_prefill_token_threshold", 0)
-        self.prefill_is_last = False    # set by _schedule_exclusive: is this prefill step the last before decode?
         # PHASE-SWITCH Part 2(a): fewer/larger prefill waves. When switch_p2 is on, a prefill wave only
         # STARTS once KV drains to <= switch_p2_low, then (p2_prefilling) fills until KV is full -> far
         # fewer decode<->prefill switches (each pays a streaming<->topk re-warm). Default OFF = unchanged.
         self.switch_p2 = False
         self.switch_p2_low = 0.5
         self.p2_prefilling = False
+        # cyclic 流水线: engine 的相位控制器直接拥有 prefill<->decode 门。cyclic_on 时,
+        # cyclic_prefill_allowed 完全决定本步能否 prefill(prefill 打满 KV 聚一个 wave -> decode)。
+        self.cyclic_on = False
+        self.cyclic_prefill_allowed = True
 
     def is_finished(self):
         return not self.waiting and not self.running
@@ -112,7 +115,9 @@ class Scheduler:
         # wave has begun keep filling (p2_prefilling) until KV is full.  This batches the frequent small
         # prefill injections (one per freed KV block) into a few large waves -> far fewer phase switches.
         allow_prefill = True
-        if self.switch_p2 and self.waiting:
+        if self.cyclic_on:
+            allow_prefill = self.cyclic_prefill_allowed      # engine 相位控制器拥有此门(prefill 打满 KV)
+        elif self.switch_p2 and self.waiting:
             used_frac = len(self.block_manager.used_block_ids) / max(1, len(self.block_manager.blocks))
             if not self.p2_prefilling and used_frac <= self.switch_p2_low:
                 self.p2_prefilling = True                    # KV drained enough -> open a new wave
@@ -144,13 +149,7 @@ class Scheduler:
             scheduled_seqs.append(seq)
 
         if scheduled_seqs:
-            # PHASE-SWITCH Part 1 signal: this prefill step is the LAST before decode iff no further
-            # prefill can be admitted next (waiting empty, or the next waiting seq can't get KV) while
-            # there ARE running seqs to decode.  Known BEFORE this prefill step's forward runs.
-            self.prefill_is_last = bool(self.running) and (
-                not self.waiting or self.block_manager.can_allocate(self.waiting[0]) == -1)
             return scheduled_seqs, True
-        self.prefill_is_last = False
         self.p2_prefilling = False       # nothing prefilled this step -> the wave (if any) is over
 
         # decode

@@ -112,7 +112,8 @@ class ExpertCacheManager:
     ) -> None:
         if num_slots < 1:
             raise ValueError(f"num_slots must be >= 1, got {num_slots}")
-        self.num_slots: int = num_slots
+        self.num_slots: int = num_slots       # USABLE slot count (drives capacity sizing)
+        self._view_len: int = num_slots        # physical-id space for _slot_key (== num_slots unless unified pager)
         self.num_layers: int = num_layers
         self.num_experts: int = num_experts
         self.policy: EvictionPolicy = policy
@@ -193,14 +194,14 @@ class ExpertCacheManager:
                 self._stage_dn = [torch.empty(hidden, moe_inter, dtype=torch.float8_e4m3fn,
                                               device=self.device) for _ in range(num_staging_buffers)]
             elif self.quant == "int4":                                # packed nibbles + group-scale staging
-                gs = INT4_GROUP_SIZE
+                group_size = INT4_GROUP_SIZE
                 self._stage_gu = [torch.empty(2 * moe_inter, hidden // 2, dtype=torch.uint8,
                                               device=self.device) for _ in range(num_staging_buffers)]
                 self._stage_dn = [torch.empty(hidden, moe_inter // 2, dtype=torch.uint8,
                                               device=self.device) for _ in range(num_staging_buffers)]
-                self._stage_gu_scale = [torch.empty(2 * moe_inter, hidden // gs, dtype=torch.float32,
+                self._stage_gu_scale = [torch.empty(2 * moe_inter, hidden // group_size, dtype=torch.float32,
                                                     device=self.device) for _ in range(num_staging_buffers)]
-                self._stage_dn_scale = [torch.empty(hidden, moe_inter // gs, dtype=torch.float32,
+                self._stage_dn_scale = [torch.empty(hidden, moe_inter // group_size, dtype=torch.float32,
                                                     device=self.device) for _ in range(num_staging_buffers)]
 
     # ------------------------------------------------------------------ residency queries
@@ -308,14 +309,14 @@ class ExpertCacheManager:
         """Lazily allocate per-stream WHOLE-LAYER staging (fp8 only): gate_up[E,2I,H], down[E,H,I],
         scale grids, and a slot-index buffer.  ~600MB each, so built on first admit_layer."""
         E, I, H = self.num_experts, self.moe_inter, self.hidden
-        n = max(1, len(self.streams))
+        num_streams = max(1, len(self.streams))
         self._layer_stage = [{
             "gate_up": torch.empty(E, 2 * I, H, dtype=torch.float8_e4m3fn, device=self.device),
             "down": torch.empty(E, H, I, dtype=torch.float8_e4m3fn, device=self.device),
             "scale_gu": torch.empty(E, 2, dtype=torch.float32, device=self.device),
             "scale_dn": torch.empty(E, dtype=torch.float32, device=self.device),
             "slots": torch.empty(E, dtype=torch.long, device=self.device),
-        } for _ in range(n)]
+        } for _ in range(num_streams)]
 
     def admit_layer(self, layer_id: int) -> None:
         """Batched whole-layer fetch (TRUE layer-wise streaming): ensure ALL of `layer_id`'s experts are
@@ -543,16 +544,63 @@ class ExpertCacheManager:
         if window_layers is not None:
             self.window_layers = window_layers
 
+    # ------------------------------------------------------------------ unified-pager (shared arena)
+    def attach_external_pool(self, gate_up: "torch.Tensor", down: "torch.Tensor",
+                             free_slot_ids: "list[int]") -> None:
+        """Unified-pager mode: replace the self-owned weight pool with external VIEWS (into the shared
+        super-cell arena) and restrict allocatable slots to `free_slot_ids` (the expert region's
+        physical slot ids).  Slot ids are now PHYSICAL indices into the views, not dense 0..N -- so the
+        metadata tables are sized to the full view length and only the given ids start free."""
+        assert gate_up.shape[0] == down.shape[0], "gate_up/down must share slot count"
+        nview = int(gate_up.shape[0])
+        assert all(0 <= s < nview for s in free_slot_ids), "free slot id out of view range"
+        self._gate_up = gate_up
+        self._down = down
+        # _view_len = physical-id space (indexes _slot_key / the weight views); num_slots = USABLE slot
+        # count (the expert region) -- the latter drives all capacity sizing (e.g. decode-prefetch's
+        # free_experts = num_slots - depth*E in expert_offload).  Conflating them (num_slots = view length
+        # = 8*C) made the prefetcher think it had ~12x the real slots -> over-prefetch -> thrash.
+        self._view_len = nview
+        self.num_slots = len(free_slot_ids)
+        self._base_free_ids = list(free_slot_ids)         # the resettable free set (== current expert region)
+        self._slot_key = [None] * nview
+        self._key_slot.clear()
+        self._free = list(free_slot_ids)
+        self._lru.clear(); self._layer_slots.clear(); self._layer_lru.clear(); self._pinned.clear()
+
+    def add_free_slots(self, slot_ids: "list[int]") -> None:
+        """Movable boundary: publish newly-available expert slots (bytes freed by flipped KV cells)."""
+        self._free.extend(slot_ids)
+        self.num_slots += len(slot_ids)                   # usable pool grew
+        if hasattr(self, "_base_free_ids"):
+            self._base_free_ids.extend(slot_ids)
+
+    def remove_slots(self, slot_ids: "list[int]") -> None:
+        """Movable boundary (shrink): drop these slots from the pool entirely -- evict any resident
+        (reloadable cache -> lossless) and unlist them from free.  They must NOT be pinned.  Their bytes
+        are about to be reinterpreted as KV, so the cache must never touch these ids again (they are
+        neither free nor resident afterwards)."""
+        sset = set(slot_ids)
+        assert not (sset & self._pinned), "cannot remove pinned expert slots"
+        for s in slot_ids:
+            if self._slot_key[s] is not None:
+                self._evict(s)                        # drops residency metadata (reloads on demand later)
+        self._free = [s for s in self._free if s not in sset]
+        self.num_slots -= len(slot_ids)               # usable pool shrank
+        if hasattr(self, "_base_free_ids"):
+            self._base_free_ids = [s for s in self._base_free_ids if s not in sset]
+
     def flush(self) -> None:
         """Evict every (unpinned) resident, returning the pool to all-free.  Raises if any pinned."""
         if self._pinned:
             raise RuntimeError("cannot flush while slots are pinned")
-        self._slot_key = [None] * self.num_slots
+        self._slot_key = [None] * getattr(self, "_view_len", self.num_slots)
         self._key_slot.clear()
         self._lru.clear()
         self._layer_slots.clear()
         self._layer_lru.clear()
-        self._free = list(range(self.num_slots))
+        # unified pager: reset to the (physical-id) expert region, not the whole view
+        self._free = list(self._base_free_ids) if hasattr(self, "_base_free_ids") else list(range(self.num_slots))
 
     def reset_stats(self) -> None:
         """Zero the hit/miss/swap/evict counters (keeps residents)."""
