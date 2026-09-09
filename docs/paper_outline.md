@@ -1,3 +1,7 @@
+**Status note (4090, 2026-09)**: unified pager 已建成(super_cell.py,架构自适应);adaptive 控制器已建成。本文 C3 的 'beat all static' 主张在 4090/Gen4 上不成立(带宽减函数),叙事需改为 max-regret + 过载最优。详见 docs/summary_4090.md、repro_4090.md。
+
+---
+
 # Paper Outline — Phase-Aware Dynamic HBM Partitioning for Batched MoE Offload Serving
 
 Working title: **"Splitting HBM Between Experts and KV: Phase-Aware Dynamic Partitioning for
@@ -26,7 +30,7 @@ we **dynamically re-partition HBM across the phase boundary** and get both.
   quantify −35% TTFT above vs +9% below. [DONE]
 - **C3 (mechanism).** Phase-aware dynamic HBM repartitioning (expert-cache↔KV-pool), driven by the
   prefill→decode transition and by context growth, enabled by a unified pager + a cost-model
-  controller. [partial: cost model DONE; unified pager + controller TODO]
+  controller. [unified pager DONE; cost model DONE(3090); controller = adaptive 已建,但 Gen4 上 beat-all-static 不成立,故事改 max-regret — 见 docs/summary_4090.md]
 - **C4 (evaluation).** End-to-end TTFT/throughput gains over static partitioning + prior offload
   serving on Qwen3-30B/3090. [TODO]
 

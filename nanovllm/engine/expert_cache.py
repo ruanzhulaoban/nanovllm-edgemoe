@@ -176,6 +176,7 @@ class ExpertCacheManager:
         self.quant = getattr(store, "quant", None)
         self.hidden = hidden
         self.moe_inter = moe_inter
+        self._spc = None                              # set by attach_external_pool for 4-D pools
         # lazily-allocated per-stream LAYER staging (whole layer's E experts) for batched admit_layer;
         # big (~600MB fp8 each) so only built on first full-layer fetch.  None => not yet allocated.
         self._layer_stage: "list[dict] | None" = None
@@ -233,13 +234,16 @@ class ExpertCacheManager:
         """
         if not self.backed:
             raise RuntimeError("weights() is unavailable in metadata-only mode")
-        return self._gate_up[slot], self._down[slot]
+        return self._slot_views(slot)
 
     def weights_batch(self, slots: "torch.Tensor") -> "tuple[torch.Tensor, torch.Tensor]":
         """Gather fused weights for many slots at once (for a grouped GEMM):
         (gate_up[len,2*moe_inter,hidden], down[len,hidden,moe_inter])."""
         if not self.backed:
             raise RuntimeError("weights_batch() is unavailable in metadata-only mode")
+        if self._spc is not None:
+            c, j = torch.div(slots, self._spc, rounding_mode="floor"), slots % self._spc
+            return self._gate_up[c, j], self._down[c, j]
         return self._gate_up[slots], self._down[slots]
 
     # ------------------------------------------------------------------ recency bookkeeping
@@ -439,7 +443,7 @@ class ExpertCacheManager:
         clobber; within one stream all ops are ordered so a dequant always finishes before the next load
         on that stream overwrites the staging."""
         gate, up, down, scale = self.store.read_expert(layer_id, expert_id)
-        gate_up, down_pool = self._gate_up[slot], self._down[slot]
+        gate_up, down_pool = self._slot_views(slot)
         inter = gate.shape[0]
         stream_index = self._stream_idx(layer_id)
         stream_ctx = torch.cuda.stream(self.streams[stream_index]) if self.streams else _nullctx()
@@ -546,13 +550,19 @@ class ExpertCacheManager:
 
     # ------------------------------------------------------------------ unified-pager (shared arena)
     def attach_external_pool(self, gate_up: "torch.Tensor", down: "torch.Tensor",
-                             free_slot_ids: "list[int]") -> None:
-        """Unified-pager mode: replace the self-owned weight pool with external VIEWS (into the shared
-        super-cell arena) and restrict allocatable slots to `free_slot_ids` (the expert region's
-        physical slot ids).  Slot ids are now PHYSICAL indices into the views, not dense 0..N -- so the
-        metadata tables are sized to the full view length and only the given ids start free."""
-        assert gate_up.shape[0] == down.shape[0], "gate_up/down must share slot count"
-        nview = int(gate_up.shape[0])
+                             free_slot_ids: "list[int]", slots_per_cell: int | None = None) -> None:
+        """Unified-pager mode: replace the self-owned weight pool with external VIEWS into the shared
+        super-cell arena.  Views may be 3-D [n_slots, ...] (dense, exact-fit cells) or 4-D
+        [C, slots_per_cell, ...] (padded cells for non-LCM-friendly geometries -- slot p lives at
+        (p//spc, p%spc)); `slots_per_cell` given selects the divmod indexing.  Slot ids are PHYSICAL
+        indices; metadata tables are sized to the full view and only the given ids start free."""
+        self._spc = slots_per_cell                  # None -> dense 3-D view (slot = flat index)
+        if slots_per_cell is not None:
+            C, spc = gate_up.shape[0], gate_up.shape[1]
+            assert gate_up.shape[:2] == down.shape[:2] and spc == slots_per_cell
+            nview = C * spc
+        else:
+            nview = int(gate_up.shape[0])
         assert all(0 <= s < nview for s in free_slot_ids), "free slot id out of view range"
         self._gate_up = gate_up
         self._down = down
@@ -567,6 +577,13 @@ class ExpertCacheManager:
         self._key_slot.clear()
         self._free = list(free_slot_ids)
         self._lru.clear(); self._layer_slots.clear(); self._layer_lru.clear(); self._pinned.clear()
+
+    def _slot_views(self, slot: int) -> "tuple[torch.Tensor, torch.Tensor]":
+        """(gate_up, down) weight views for a physical slot id (divmod for 4-D padded pools)."""
+        if self._spc is not None:
+            c, j = divmod(slot, self._spc)
+            return self._gate_up[c, j], self._down[c, j]
+        return self._gate_up[slot], self._down[slot]
 
     def add_free_slots(self, slot_ids: "list[int]") -> None:
         """Movable boundary: publish newly-available expert slots (bytes freed by flipped KV cells)."""

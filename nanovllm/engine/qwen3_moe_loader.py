@@ -21,7 +21,8 @@ from nanovllm.models.qwen3_moe_causal import Qwen3MoeForCausalLM, config_from_hf
 def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device: "torch.device | str",
                           gpu_cache_experts: int | None = None, num_slots: int | None = None,
                           topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
-                          disk_latency_ms: float = 0.0, quant: str | None = None):
+                          disk_latency_ms: float = 0.0, quant: str | None = None,
+                          layer_offset: int = 0):
     """Build (runtime, store, cache) for a pure-GPU expert-offload run.
 
     Pool sizing: give EITHER `num_slots` (the flat pool size, the native knob) OR `gpu_cache_experts`
@@ -38,7 +39,8 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
         topk_per_layer = max(1, num_slots // num_layers)   # = cap when num_slots == cap * L
     store = ExpertStore(model_path, num_experts, num_layers, hidden, moe_inter, dtype,
                         pin_memory=(cpu_mem_limit_gib is None),
-                        cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant)
+                        cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms,
+                        quant=quant, layer_offset=layer_offset)
     # Unified flat expert pool of `num_slots` slots, each mapping to any (layer, expert); the same
     # slots are repurposed by eviction policy at run time (decode top-k / prefill streaming).
     cache = ExpertCacheManager(

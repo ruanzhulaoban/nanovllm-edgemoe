@@ -59,10 +59,13 @@ class ExpertStore:
     def __init__(self, model_path: str, num_experts: int, num_layers: int, hidden: int,
                  moe_inter: int, dtype: torch.dtype, pin_memory: bool = True,
                  cpu_mem_limit_gib: float | None = None, disk_latency_ms: float = 0.0,
-                 quant: str | None = None) -> None:
+                 quant: str | None = None, layer_offset: int = 0) -> None:
         self.model_path = model_path
         self.num_experts = num_experts
         self.num_layers = num_layers
+        # store layer i reads checkpoint layer (i + layer_offset): deepseek's layer 0 is dense,
+        # so its 27 MoE layers live at checkpoint ids 1..27.
+        self.layer_offset = layer_offset
         self.hidden = hidden
         self.moe_inter = moe_inter
         self.dtype = dtype
@@ -130,7 +133,7 @@ class ExpertStore:
         """Read one expert's three projections from the checkpoint.  Returns (gate, up, down, scale):
         scale is None for bf16, (gate/up/down_scale) per-tensor floats for fp8, or a triple of
         group-wise scale TENSORS for int4 (gate/up/down each packed uint8 with its own scale grid)."""
-        base = f"model.layers.{layer_id}.mlp.experts.{expert_id}."
+        base = f"model.layers.{layer_id + self.layer_offset}.mlp.experts.{expert_id}."
         gate = self._get(base + "gate_proj.weight").to(self.dtype)   # [moe_inter, hidden]
         up = self._get(base + "up_proj.weight").to(self.dtype)       # [moe_inter, hidden]
         down = self._get(base + "down_proj.weight").to(self.dtype)   # [hidden, moe_inter]
@@ -184,7 +187,7 @@ class ExpertStore:
             up_scale = torch.empty(E, dtype=torch.float32)
             down_scale = torch.empty(E, dtype=torch.float32)
         for expert_id in range(E):
-            base = f"model.layers.{layer_id}.mlp.experts.{expert_id}."
+            base = f"model.layers.{layer_id + self.layer_offset}.mlp.experts.{expert_id}."
             gate = self._get(base + "gate_proj.weight").to(self.dtype)
             up = self._get(base + "up_proj.weight").to(self.dtype)
             down_w = self._get(base + "down_proj.weight").to(self.dtype)
@@ -205,14 +208,67 @@ class ExpertStore:
                 scale = tuple(s.pin_memory() for s in scale)
         return {"gate_up": gate_up, "down": down, "scale": scale}
 
+    # -- disk cache for the fp8/int4 layer blocks (re-quantizing 60GB of bf16 on every engine load
+    # costs ~5-8 min; the quantized per-layer blocks are a pure function of (model_path, quant),
+    # so persist them once and reload (fast read + re-pin) on later runs.  Cache file lives next to
+    # the model; any shape/dtype mismatch or IO error falls back to a full rebuild.
+    def _layer_block_cache_path(self) -> str:
+        tag = self.quant if self.quant in ("fp8", "int4") else "bf16"
+        return os.path.join(self.model_path, f".expert_layer_blocks_{tag}.pt")
+
+    def _save_layer_blocks(self) -> None:
+        try:
+            payload = {}
+            for layer_id, block in self._layer_blocks.items():
+                entry = {"gate_up": block["gate_up"], "down": block["down"]}
+                if block["scale"] is not None:
+                    entry["scale"] = tuple(block["scale"])
+                payload[layer_id] = entry
+            torch.save(payload, self._layer_block_cache_path())
+            print(f"[expert-store] saved layer-block cache -> {self._layer_block_cache_path()}",
+                  flush=True)
+        except Exception as exc:                             # cache write is best-effort
+            print(f"[expert-store] layer-block cache save failed ({exc}); continuing", flush=True)
+
+    def _load_layer_blocks(self) -> bool:
+        path = self._layer_block_cache_path()
+        if not os.path.exists(path):
+            return False
+        try:
+            payload = torch.load(path, map_location="cpu", weights_only=False)
+            if len(payload) != self.num_layers:
+                raise ValueError(f"cached {len(payload)} layers, expected {self.num_layers}")
+            blocks = {}
+            for layer_id, entry in payload.items():
+                gate_up, down = entry["gate_up"], entry["down"]
+                if gate_up.shape[0] != self.num_experts:
+                    raise ValueError(f"layer {layer_id}: cached {gate_up.shape[0]} experts")
+                scale = tuple(entry["scale"]) if entry.get("scale") is not None else None
+                if self.pin_memory:
+                    gate_up, down = gate_up.pin_memory(), down.pin_memory()
+                    if scale is not None:
+                        scale = tuple(s.pin_memory() for s in scale)
+                blocks[layer_id] = {"gate_up": gate_up, "down": down, "scale": scale}
+            self._layer_blocks = blocks
+            print(f"[expert-store] loaded layer-block cache <- {path}", flush=True)
+            return True
+        except Exception as exc:
+            print(f"[expert-store] layer-block cache unusable ({exc}); rebuilding", flush=True)
+            self._layer_blocks = None
+            return False
+
     def init_ram_tier(self) -> None:
         """Build + warm the host-RAM tier.  When the whole model fits (no cpu_mem_limit_gib) this builds
         per-layer CONTIGUOUS blocks (for batched DMA); otherwise a bounded per-expert LRU tier sized by
         cpu_mem_limit_gib, warmed expert-major so each layer starts with an even resident share."""
         total_experts = self.num_layers * self.num_experts
         if self.cpu_mem_limit_gib is None:                   # full fit -> per-layer contiguous blocks
+            if self._load_layer_blocks():
+                self.ram_hits = self.disk_misses = 0
+                return
             self._layer_blocks = {layer_id: self._build_layer_block(layer_id)
                                   for layer_id in range(self.num_layers)}
+            self._save_layer_blocks()
             self.ram_hits = self.disk_misses = 0
             gib = total_experts * self.bytes_per_expert() / (1 << 30)
             print(f"[expert-store] RAM tier: {total_experts} experts ({gib:.1f} GiB) as "
@@ -468,6 +524,11 @@ class MoERuntime:
         # tokens/expert above which grouped GEMM stops helping (GEMM turns FLOP- from latency-bound).
         # A HARDWARE property (~GEMM efficiency knee), not a workload one -- retune per GPU, not per batch.
         self.grouped_max_capacity: int = 448
+        # miss 批量化: True -> 一层内 miss 按空闲 slot 分 chunk admit(发 DMA 不同步),每 chunk 一次
+        # sync 后逐个 emit。 实测(decode 小 batch): 纯净收益 ~2-5%, 右臂(hit 高、miss 少)更多。
+        # 默认 True; NVLM_BATCH_MISS=0 可关。 (grouped GEMM 在 decode 小 batch 下 padding 爆炸,
+        # 已实测为负收益, 移除。)
+        self.batch_miss: bool = True
         self.coverage: list[int] | None = None
         self.coverage_by_layer: "dict[int, list[int]] | None" = None   # decode 每层 working set(诊断问题3)
         # cumulative count of (layer, step) expert working-set sizes -- summed across every layer
@@ -695,18 +756,35 @@ class OffloadedExperts(nn.Module):
                     emit(expert_id, *cache.weights(cache.slot_of(layer, expert_id)))
             self.runtime.seg_end("expert_compute", seg)
 
-        # stream in the misses one at a time; pin the in-flight slot so the next admit can't evict it
-        # mid-compute, then release it (each is computed before the next admit -- works at num_slots=1).
-        for expert_id in misses:
-            seg = self.runtime.seg_start()            # SEG 2: on-demand miss fetch (admit+sync, NO compute)
-            slot, _ = cache.admit(layer, expert_id)  # miss: reclaim a slot + DMA the weights on the stream
-            cache.pin(slot)
-            cache.sync(layer)
-            self.runtime.seg_end("miss_fetch", seg)
-            seg = self.runtime.seg_start()            # SEG 3b: miss-expert compute (GEMMs only)
-            emit(expert_id, *cache.weights(slot))
-            self.runtime.seg_end("expert_compute", seg)
-            cache.unpin(slot)
+        # stream in the misses; 批量模式: 按空闲 slot 数分 chunk, 每 chunk 一次 sync(旧模式是每 miss 一次)
+        if misses and self.runtime.batch_miss:
+            chunk_cap = max(1, cache.num_free())              # 一次最多 pin 这么多
+            for c0 in range(0, len(misses), chunk_cap):
+                chunk = misses[c0:c0 + chunk_cap]
+                seg = self.runtime.seg_start()            # SEG 2: on-demand miss fetch (admit+sync, NO compute)
+                slots = []
+                for expert_id in chunk:
+                    slot, _ = cache.admit(layer, expert_id)  # DMA on the stream, no sync yet
+                    cache.pin(slot)                          # 防后续 admit 驱逐它
+                    slots.append((expert_id, slot))
+                cache.sync(layer)                            # 一次同步等本 chunk 全部 miss DMA
+                self.runtime.seg_end("miss_fetch", seg)
+                seg = self.runtime.seg_start()            # SEG 3b: miss-expert compute (GEMMs only)
+                for expert_id, slot in slots:
+                    emit(expert_id, *cache.weights(slot))
+                    cache.unpin(slot)
+                self.runtime.seg_end("expert_compute", seg)
+        else:
+            for expert_id in misses:
+                seg = self.runtime.seg_start()            # SEG 2: on-demand miss fetch (admit+sync, NO compute)
+                slot, _ = cache.admit(layer, expert_id)  # miss: reclaim a slot + DMA the weights on the stream
+                cache.pin(slot)
+                cache.sync(layer)
+                self.runtime.seg_end("miss_fetch", seg)
+                seg = self.runtime.seg_start()            # SEG 3b: miss-expert compute (GEMMs only)
+                emit(expert_id, *cache.weights(slot))
+                self.runtime.seg_end("expert_compute", seg)
+                cache.unpin(slot)
 
         # record this layer's routing and speculatively prefetch the NEXT layer (full-layer streaming,
         # DMA on the swap stream, no sync) so it overlaps the next layer's attention/norm compute.

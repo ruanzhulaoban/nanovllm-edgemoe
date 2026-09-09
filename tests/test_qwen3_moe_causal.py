@@ -12,7 +12,7 @@ from torch import nn
 from nanovllm.models.qwen3_moe_causal import (
     Qwen3MoeForCausalLM, config_from_hf, expected_base_params, expert_param_names)
 
-CKPT = "/cephfs/wanghanshuo/models/qwen3-30b"
+CKPT = os.environ.get("QWEN3_CKPT", "/root/models/qwen3-30b")
 
 
 class _NoParamExperts(nn.Module):                      # param-less: model owns only BASE weights

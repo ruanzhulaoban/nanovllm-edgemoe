@@ -93,9 +93,38 @@ class Attention(nn.Module):
                                        max_seqlen_k=context.max_seqlen_k, cu_seqlens_k=context.cu_seqlens_k,
                                        softmax_scale=self.scale, causal=True, block_table=context.block_tables)
         else:    # decode
-            o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
-                                        cache_seqlens=context.context_lens, block_table=context.block_tables,
-                                        softmax_scale=self.scale, causal=True)
+            cpu_rows = context.cpu_rows
+            if cpu_rows:
+                o = self._forward_decode_split(q, k, v, k_cache, v_cache, context, _rt)
+            else:
+                o = flash_attn_with_kvcache(q.unsqueeze(1), k_cache, v_cache,
+                                            cache_seqlens=context.context_lens, block_table=context.block_tables,
+                                            softmax_scale=self.scale, causal=True)
         if _rt is not None:
             _rt.seg_end("attention", _seg)
+        return o
+
+    def _forward_decode_split(self, q, k, v, k_cache, v_cache, context, runtime):
+        """Decode with a CPU lane: GPU rows via flash_attn on the paged cache; CPU rows (their
+        KV lives in host stores) via CPULaneManager (append new k/v, AMX attention, H2D back).
+        context.block_tables/context_lens cover ONLY the GPU rows in this mode."""
+        cpu_rows = context.cpu_rows
+        lane = getattr(runtime, "cpu_lane", None)
+        assert lane is not None, "cpu_rows set but runtime has no cpu_lane manager"
+        B = q.shape[0]
+        cpu_set = set(cpu_rows)
+        gpu_rows = [i for i in range(B) if i not in cpu_set]
+        o = torch.empty(B, 1, self.num_heads, self.head_dim, dtype=q.dtype, device=q.device)
+        if gpu_rows:
+            gi = torch.tensor(gpu_rows, dtype=torch.long, device=q.device)
+            o[gi] = flash_attn_with_kvcache(q[gi].unsqueeze(1), k_cache, v_cache,
+                                            cache_seqlens=context.context_lens,
+                                            block_table=context.block_tables,
+                                            softmax_scale=self.scale, causal=True)
+        ci = torch.tensor(cpu_rows, dtype=torch.long, device=q.device)
+        _seg_cpu = runtime.seg_start() if runtime is not None else None  # CPU 行 attention(GPU 空等)
+        o[ci] = lane.attend_rows(q[ci], k[ci], v[ci], context.cpu_seq_ids,
+                                 getattr(self, "layer_id", -1)).unsqueeze(1)
+        if runtime is not None:
+            runtime.seg_end("cpu_attention", _seg_cpu)
         return o

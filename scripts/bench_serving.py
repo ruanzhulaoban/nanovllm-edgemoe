@@ -51,6 +51,12 @@ CONFIGS: "dict[str, dict]" = {
     # cache 提命中)-> 完成 reprefill_frac 的 batch 后 shrink 回 min-cap 重新 prefill。需 --unified。
     "cyclic":    dict(phase_aware=True,  prefetch=True,  full_layer=True,  chunked=False, cyclic=True,
                       reprefill_frac=0.4),
+    # adaptive 连续双向边界(无 wave gate, prefill 随到随进; 每步按 free KV 水位 ±1 cell): 需 --unified。
+    "adaptive":  dict(phase_aware=True,  prefetch=True,  full_layer=True,  chunked=False, cyclic=False,
+                      adaptive=True),
+    # 只开边界 grow/shrink、不开 streaming prefill(分离 boundary 与 pillar-1 的叠加效应)
+    "topk_adaptive": dict(phase_aware=False, prefetch=False, full_layer=False, chunked=False,
+                          cyclic=False, adaptive=True),
 }
 
 
@@ -108,6 +114,7 @@ def run_one(engine: OffloadEngine, spec: "dict[str, bool]", prompts: "list[list[
     # 先重置上一个 config 可能留下的 cyclic 状态(必须在 warm 之前:否则 warm 会在旧的 cyclic-on /
     # 已 grow 的边界上跑,把状态搞乱)。再把边界 shrink 回构造时的 min-cap,恢复满 KV。
     engine.cyclic_on = False; engine.scheduler.cyclic_on = False; engine.auto_grow_on = False
+    engine.adaptive_on = False
     engine.scheduler.cyclic_prefill_allowed = True
     if getattr(engine, "unified_pager", False) and engine.allocator is not None:
         extra = engine.allocator.expert_cells - engine._init_expert_cells
@@ -124,6 +131,9 @@ def run_one(engine: OffloadEngine, spec: "dict[str, bool]", prompts: "list[list[
     if spec.get("cyclic"):
         assert engine.unified_pager, "cyclic config 需要 --unified(可移动边界的共享 arena)"
         engine.enable_cyclic(reprefill_frac=spec.get("reprefill_frac", 0.4))
+    if spec.get("adaptive"):
+        assert engine.unified_pager, "adaptive config 需要 --unified(可移动边界的共享 arena)"
+        engine.enable_adaptive(buffer_blocks=12)
     result = engine.run_batch([p[:] for p in prompts], max_tokens=gen, step_log=True,
                               gen_lengths=gen_lengths)      # step_log=True -> summarize() can count waves
     out = summarize(result)
@@ -132,6 +142,10 @@ def run_one(engine: OffloadEngine, spec: "dict[str, bool]", prompts: "list[list[
         out["cyc_switches"] = len(engine.cyclic_events)
         out["cyc_cap_min"] = engine._init_expert_cells * spc // L
         out["cyc_cap_max"] = engine._cap_peak_cells * spc // L
+    if spec.get("adaptive"):                               # 记录 cap 峰值 + 边界切换累计耗时
+        L = engine.cfg["num_hidden_layers"]; spc = engine.allocator.slots_per_cell
+        out["ada_cap_max"] = engine._cap_peak_cells * spc // L
+        out["ada_switch_ms"] = engine._switch_ms
     return out
 
 
@@ -172,6 +186,9 @@ def main() -> None:
                         help="expert/KV 共用可移动边界的 super-cell arena(cyclic 必需;静态 config 在其上固定边界跑)")
     parser.add_argument("--unified-cells", type=int, default=None,
                         help="共享 arena 的 super-cell 数 C(--unified 时);None=按 KV 预算自动")
+    parser.add_argument("--cpu-kv-gib", type=float, default=None, help="CPU lane KV 预算(GiB)")
+    parser.add_argument("--cpu-lane-min-ctx", type=int, default=None,
+                        help="CPU lane: prompt >= 此 token 数的序列在 prefill 完成后迁往 CPU attention")
     args = parser.parse_args()
     if "cyclic" in args.configs:
         args.unified = True                  # cyclic 需要可移动边界的共享 arena
@@ -216,7 +233,8 @@ def main() -> None:
                 engine = OffloadEngine(args.model, num_slots=slots, quant=args.quant,
                                        gpu_memory_utilization=args.gpu_mem_util, kv_mem_gib=kv_gib,
                                        topk_per_layer=cap, max_num_seqs=1024, max_num_batched_tokens=8192,
-                                       unified_pager=args.unified, unified_total_cells=args.unified_cells)
+                                       unified_pager=args.unified, unified_total_cells=args.unified_cells,
+                                       cpu_kv_gib=args.cpu_kv_gib, cpu_lane_min_ctx=args.cpu_lane_min_ctx)
             except (AssertionError, torch.cuda.OutOfMemoryError) as exc:
                 print(f"{cap:>4} {slots:>5} {kv_lbl:>6}  SKIP (infeasible: {exc})")
                 continue
@@ -246,6 +264,8 @@ def main() -> None:
                       f"{metrics['waves']:>5}{floor}", flush=True)
                 torch.cuda.empty_cache()
             del engine
+            from nanovllm.engine.expert_offload import set_active_runtime
+            set_active_runtime(None)          # 全局 runtime 句柄会钉住旧引擎的 GPU 池
             gc.collect()
             torch.cuda.empty_cache()
 

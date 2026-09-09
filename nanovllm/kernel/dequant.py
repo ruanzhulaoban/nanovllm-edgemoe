@@ -77,7 +77,8 @@ def _dequant_int4_kernel(packed_ptr, scale_ptr, dst_ptr, C, num_groups,
 
 @triton.jit
 def _dequant_fp8_gateup_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr,
-                               ROWS, HALF, C, dst_slot_stride, dst_row_stride, BLOCK: tl.constexpr):
+                               ROWS, HALF, C, dst_slot_stride, dst_row_stride,
+                               SPC, CELL_STRIDE, BLOCK: tl.constexpr):
     expert = tl.program_id(0)
     row = tl.program_id(1)
     slot = tl.load(slots_ptr + expert)
@@ -88,15 +89,20 @@ def _dequant_fp8_gateup_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr,
     src_off = (expert * ROWS + row) * C + col          # staging [E, ROWS, C] contiguous
     idx = tl.load(src_ptr + src_off, mask=mask, other=0).to(tl.int32)
     val = tl.load(lut_ptr + idx, mask=mask) * scale
-    # STRIDE-AWARE: contiguous pool -> slot_stride=ROWS*C, row_stride=C (== old); unified as_strided pool
-    # -> slot_stride=slot_numel (=3*I*H), row_stride=H.  int64: slot*slot_numel overflows int32.
-    dst_off = slot.to(tl.int64) * dst_slot_stride + row * dst_row_stride + col
+    # pool addressing: SPC==0 -> dense 3-D (slot * slot_stride); SPC>0 -> 4-D padded cells:
+    # slot -> (cell = slot//SPC, row_in_cell = slot%SPC), offset = cell*CELL_STRIDE + row*SLOT_STRIDE.
+    if SPC > 0:
+        base = (slot // SPC).to(tl.int64) * CELL_STRIDE + (slot % SPC).to(tl.int64) * dst_slot_stride
+    else:
+        base = slot.to(tl.int64) * dst_slot_stride
+    dst_off = base + row * dst_row_stride + col
     tl.store(dst_ptr + dst_off, val, mask=mask)
 
 
 @triton.jit
 def _dequant_fp8_down_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr, ROWS, C,
-                             dst_slot_stride, dst_row_stride, BLOCK: tl.constexpr):
+                             dst_slot_stride, dst_row_stride, SPC, CELL_STRIDE,
+                             BLOCK: tl.constexpr):
     expert = tl.program_id(0)
     row = tl.program_id(1)
     slot = tl.load(slots_ptr + expert)
@@ -105,7 +111,11 @@ def _dequant_fp8_down_kernel(src_ptr, lut_ptr, dst_ptr, scale_ptr, slots_ptr, RO
     mask = col < C
     idx = tl.load(src_ptr + (expert * ROWS + row) * C + col, mask=mask, other=0).to(tl.int32)
     val = tl.load(lut_ptr + idx, mask=mask) * scale
-    dst_off = slot.to(tl.int64) * dst_slot_stride + row * dst_row_stride + col
+    if SPC > 0:
+        base = (slot // SPC).to(tl.int64) * CELL_STRIDE + (slot % SPC).to(tl.int64) * dst_slot_stride
+    else:
+        base = slot.to(tl.int64) * dst_slot_stride
+    dst_off = base + row * dst_row_stride + col
     tl.store(dst_ptr + dst_off, val, mask=mask)
 
 
@@ -119,14 +129,24 @@ def dequant_fp8_layer(staging_gate_up: torch.Tensor, scale_gate_up: torch.Tensor
     assert dst_gate_up.stride(-1) == 1 and dst_down.stride(-1) == 1, "pool last dim must be contiguous"
     E, rows_gu, C_gu = staging_gate_up.shape
     lut = _lut(staging_gate_up.device)
+    # pool addressing: 3-D dense ([slots, R, C]) or 4-D padded cells ([C_cells, spc, R, C]).
+    if dst_gate_up.dim() == 4:
+        spc, cell_stride, slot_stride = dst_gate_up.shape[1], dst_gate_up.stride(0), dst_gate_up.stride(1)
+        row_stride_gu, row_stride_dn = dst_gate_up.stride(2), dst_down.stride(2)
+        cell_stride_dn = dst_down.stride(0)
+        assert cell_stride_dn == cell_stride and dst_down.stride(1) == slot_stride
+    else:
+        spc, cell_stride, slot_stride = 0, 0, dst_gate_up.stride(0)
+        row_stride_gu, row_stride_dn = dst_gate_up.stride(1), dst_down.stride(1)
+        cell_stride_dn = 0
     _dequant_fp8_gateup_kernel[(E, rows_gu)](staging_gate_up.view(torch.uint8), lut, dst_gate_up,
                                              scale_gate_up, slots, rows_gu, rows_gu // 2, C_gu,
-                                             dst_gate_up.stride(0), dst_gate_up.stride(1),
+                                             slot_stride, row_stride_gu, spc, cell_stride,
                                              BLOCK=triton.next_power_of_2(C_gu))
     _, rows_dn, C_dn = staging_down.shape
     _dequant_fp8_down_kernel[(E, rows_dn)](staging_down.view(torch.uint8), lut, dst_down,
                                            scale_down, slots, rows_dn, C_dn,
-                                           dst_down.stride(0), dst_down.stride(1),
+                                           slot_stride, row_stride_dn, spc, cell_stride,
                                            BLOCK=triton.next_power_of_2(C_dn))
 
 

@@ -29,6 +29,9 @@ class Sequence:
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
         self.ignore_eos = sampling_params.ignore_eos
+        # CPU lane (Stage B): True after this seq's KV has been migrated host-side; CPU-lane seqs
+        # hold NO GPU KV blocks (block_table is empty) and decode attention runs on the CPU.
+        self.cpu_lane = False
 
     def __len__(self):
         return self.num_tokens

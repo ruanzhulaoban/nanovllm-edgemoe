@@ -45,7 +45,7 @@ def _adaptive_control(self) -> None:
 
 ### 3.4 shrink / grow 的额外闸门
 - **shrink**：`expert_cells > min_cells`（不 shrink 到低于起步 min-cap，保底 expert cache）；`unpin_all()`（shrink 要 evict expert slot，不能有 pinned）；
-- **grow**：`not waiting` —— 只要有请求排队（负载压力信号）就**不 grow**，避免负载上升时还抢 KV。这是负载敏感的关键条件。
+- **grow**：`free > high AND not waiting`（保留）。曾误判此闸门掐死深过载的 grow 并移除（F3)，结果 adaptive 反而 962→1015：过载波间 free 瞬时冲高导致 grow→shrink 抖动。K 实验 hit 不动的真因是池满、无 free KV 可 grow，非闸门之过。
 
 ### 3.5 ±1 cell/步 —— 渐进，不激进
 每步最多翻 1 个 super-cell（=3 blocks / 8 slots），平滑跟随。稳但**响应慢**（实测低负载段 cap 只 grow 到 ~12，40s 内一步步没到高位）——当前优化点（步长可随 free KV 富余程度自适应加大）。

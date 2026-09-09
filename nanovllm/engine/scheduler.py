@@ -62,16 +62,18 @@ class Scheduler:
         while self.running and num_batched < budget and \
                 len(decode_scheduled) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())    # evict the newest still-running seq
+            while not seq.cpu_lane and not self.block_manager.can_append(seq):
+                victim = self._pop_preemptible()
+                if victim is not None:
+                    self.preempt(victim)
                 else:
                     self.preempt(seq)
                     break
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
-                self.block_manager.may_append(seq)
+                if not seq.cpu_lane:
+                    self.block_manager.may_append(seq)
                 decode_scheduled.append(seq)
                 num_batched += 1
         self.running.extendleft(reversed(decode_scheduled))
@@ -155,20 +157,32 @@ class Scheduler:
         # decode
         while self.running and len(scheduled_seqs) < self.max_num_seqs:
             seq = self.running.popleft()
-            while not self.block_manager.can_append(seq):
-                if self.running:
-                    self.preempt(self.running.pop())
+            # CPU-lane seqs hold no GPU KV: they never need can_append/may_append, and they are
+            # never preemption victims (preempting them would free nothing).
+            while not seq.cpu_lane and not self.block_manager.can_append(seq):
+                victim = self._pop_preemptible()
+                if victim is not None:
+                    self.preempt(victim)
                 else:
                     self.preempt(seq)
                     break
             else:
                 seq.num_scheduled_tokens = 1
                 seq.is_prefill = False
-                self.block_manager.may_append(seq)
+                if not seq.cpu_lane:
+                    self.block_manager.may_append(seq)
                 scheduled_seqs.append(seq)
         assert scheduled_seqs
         self.running.extendleft(reversed(scheduled_seqs))
         return scheduled_seqs, False
+
+    def _pop_preemptible(self) -> "Sequence | None":
+        """Rightmost RUNNING seq that holds GPU KV (cpu_lane seqs are not preemptible)."""
+        for cand in reversed(self.running):
+            if not cand.cpu_lane:
+                self.running.remove(cand)
+                return cand
+        return None
 
     def preempt(self, seq: Sequence):
         seq.status = SequenceStatus.WAITING
@@ -178,7 +192,8 @@ class Scheduler:
 
     def postprocess(self, seqs: list[Sequence], token_ids: list[int], is_prefill: bool = None):
         for seq, token_id in zip(seqs, token_ids):
-            self.block_manager.hash_blocks(seq)
+            if not seq.cpu_lane:                     # cpu-lane seqs have no GPU blocks to hash
+                self.block_manager.hash_blocks(seq)
             seq.num_cached_tokens += seq.num_scheduled_tokens
             seq.num_scheduled_tokens = 0
             # Per-seq (works for exclusive AND mixed steps): a seq that has NOT finished prefill

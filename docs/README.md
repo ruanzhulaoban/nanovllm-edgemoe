@@ -60,7 +60,9 @@
 - [docs/cost_model.md](cost_model.md) —— cap→KV→吞吐/TTFT 成本模型
 - [docs/design_three_way.md](design_three_way.md) —— `KV | 全层 top-k 常驻 | prefill 滚动缓冲` 三路划分设计
 
-**尚未做.** 在线**负载驱动的 cap↔KV 动态控制器**(成本模型 + 骨架已有,但未接入在线控制);Part 2(b)(decode 尾部批量预载,冲重过载 p99 尾部);真实数据集验证。
+**尚未做 → 状态更新(4090 时代)**:在线负载驱动 cap↔KV 控制器 **已接入**(adaptive,docs/adaptive.md;但 4090/Gen4 上"击败静态"不成立,见 repro_4090.md);真实数据集验证 **已做**(3090 + 4090);Part 2(b) 仍未做。新增:CPU lane(docs/cpu_lane.md)与跨模型 U 形扫描(docs/small_model_sweeps.md、overload_cap_matrix.md)。
+
+> 📌 本文是 3090 时代的项目总览;4090 顶层总结在 `docs/summary_4090.md`。
 
 > **勘误.** `positioning_summary.md` §4/§6 曾据成本模型估计"3090 上 prefill fetch-bound,layer-streaming 出不来"。本轮**直接测量**(分段计时)推翻了它:配合 fp8 + 整层预取 + 批量 fetch,prefill 的 fetch 实际被完全藏住(sync ≈ 0),streaming 胜出 1.94×。原估计高估了 fetch 的暴露程度、且未计入 launch-storm 才是真瓶颈。详见 [prefill_streaming.md](prefill_streaming.md)。
 

@@ -21,8 +21,8 @@ import time
 import torch
 
 from nanovllm.engine.scheduler import Scheduler
-from nanovllm.engine.sequence import Sequence
-from nanovllm.engine.qwen3_moe_loader import load_qwen3_moe
+from nanovllm.engine.sequence import Sequence, SequenceStatus
+from nanovllm.engine.moe_loader import load_moe_model
 from nanovllm.engine.super_cell import SuperCellAllocator
 from nanovllm.layers.sampler import Sampler
 from nanovllm.utils.context import set_context, reset_context, get_context
@@ -53,12 +53,17 @@ class OffloadEngine:
                  cpu_mem_limit_gib: float | None = None, disk_latency_ms: float = 0.0,
                  chunked_prefill: bool = False, long_prefill_token_threshold: int = 0,
                  kv_block_contiguous: bool = False, unified_pager: bool = False,
-                 unified_total_cells: int | None = None,
+                 unified_total_cells: int | None = None, cpu_kv_gib: float | None = None,
+                 cpu_lane_min_ctx: int | None = None,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
         num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
-        chunk (see docs/chunked_prefill_plan.md); OFF is byte-equivalent to exclusive scheduling."""
+        chunk (see docs/chunked_prefill_plan.md); OFF is byte-equivalent to exclusive scheduling.
+        `cpu_kv_gib` (default None): host-KV budget.  With `cpu_lane_min_ctx=None` it just builds a
+        paged CPUKVPool (Stage A); with `cpu_lane_min_ctx=N` it instead enables the CPU LANE
+        (Stage B): sequences whose prompt is >= N tokens migrate their KV host-side when prefill
+        completes (freeing GPU KV for the unified pager) and decode-attend on CPU (AMX)."""
         self.device = device
         self.block_size = block_size
         self.chunked_prefill = chunked_prefill
@@ -92,7 +97,7 @@ class OffloadEngine:
         self._bd = None
         self._switch_ms = 0.0                              # grow_cap/shrink_cap 的累计 CPU 延迟(手动移动边界)
         self._cap_peak_cells = 0                           # expert_cells 运行峰值
-        self.model, self.runtime, self.store, self.cache = load_qwen3_moe(
+        self.model, self.runtime, self.store, self.cache = load_moe_model(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
             cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms)
@@ -131,6 +136,27 @@ class OffloadEngine:
               f"/layer), KV pool={num_blocks} blocks "
               f"({num_blocks * self._kv_block_bytes() / (1 << 30):.1f} GiB); "
               f"kv_total(empty pool)≈{self.kv_total_blocks:.0f} blocks", flush=True)
+        # CPU lane knobs: Stage A = pool only (min_ctx None); Stage B = the live lane.
+        self.cpu_kv_pool = None
+        self.cpu_lane = None
+        self.cpu_lane_min_ctx = cpu_lane_min_ctx
+        if cpu_kv_gib is not None and cpu_lane_min_ctx is None:
+            from nanovllm.cpu import CPUKVPool
+            self.cpu_kv_pool = CPUKVPool.for_gib(
+                cpu_kv_gib, self.cfg["num_hidden_layers"], block_size,
+                self.cfg["num_key_value_heads"], self.cfg["head_dim"], dtype=self.dtype)
+            st = self.cpu_kv_pool.stats()
+            print(f"[harness] CPU KV pool={st['num_blocks']} blocks ({st['gib']:.1f} GiB pinned, "
+                  f"{st['block_mib']} MiB/block)", flush=True)
+        if cpu_kv_gib is not None and cpu_lane_min_ctx is not None:
+            assert not chunked_prefill, "cpu lane v1 needs chunked_prefill=False (exclusive steps)"
+            from nanovllm.cpu.lane import CPULaneManager
+            self.cpu_lane = CPULaneManager(self.cfg["num_hidden_layers"], self.cfg["num_key_value_heads"],
+                                           self.cfg["head_dim"], self.cfg["num_attention_heads"],
+                                           budget_gib=cpu_kv_gib, dtype=self.dtype, device=device)
+            self.runtime.cpu_lane = self.cpu_lane
+            print(f"[harness] CPU lane ON: budget={cpu_kv_gib:.1f} GiB, migrate seqs with "
+                  f"prompt >= {cpu_lane_min_ctx} tokens", flush=True)
 
     # -- KV cache sizing + allocation --------------------------------------
     def _kv_block_bytes(self) -> int:
@@ -169,11 +195,13 @@ class OffloadEngine:
         self._wire_kv_layers(k_view, v_view)
 
     def _wire_kv_layers(self, k_view, v_view) -> None:
+        self._kv_k_view, self._kv_v_view = k_view, v_view      # kept for CPU-lane migration
         layer_id = 0
         for module in self.model.modules():
             if hasattr(module, "k_cache") and hasattr(module, "v_cache"):
                 module.k_cache = k_view(layer_id)
                 module.v_cache = v_view(layer_id)
+                module.layer_id = layer_id                     # the CPU lane's per-layer stores need it
                 layer_id += 1
         assert layer_id == self.cfg["num_hidden_layers"], \
             f"wired {layer_id} kv layers, expected {self.cfg['num_hidden_layers']}"
@@ -194,7 +222,7 @@ class OffloadEngine:
         block_numel = 2 * L * self.block_size * kvh * hd    # block-contiguous (24 MiB bf16)
         itemsize = self.dtype.itemsize
         alloc = SuperCellAllocator(num_cells=1, slot_bytes=slot_numel * itemsize, block_bytes=block_numel * itemsize)
-        slots_per_cell, blocks_per_cell = alloc.slots_per_cell, alloc.blocks_per_cell            # 8, 3
+        slots_per_cell, blocks_per_cell = alloc.slots_per_cell, alloc.blocks_per_cell
         cell_numel = alloc.cell_bytes // itemsize
         expert_cells = alloc.cells_for_slots(self.num_slots)              # ceil(num_slots/8)
         if self.unified_total_cells is not None:
@@ -212,13 +240,16 @@ class OffloadEngine:
         self.cache._gate_up = None; self.cache._down = None
         torch.cuda.empty_cache()
         self.kv_arena = torch.empty(C * cell_numel, dtype=self.dtype, device=self.device)
-        # KV view: block-contiguous [C*3, 2, L, bs, Hkv, hd] (block b at b*block_numel)
+        # KV view: block b at b*block_numel ALWAYS (cell = bpc*block by construction) -> contiguous
         self.kv_cache = self.kv_arena.view(C * blocks_per_cell, 2, L, self.block_size, kvh, hd)
         self._wire_kv_layers(lambda lid: self.kv_cache[:, 0, lid], lambda lid: self.kv_cache[:, 1, lid])
-        # expert view: slot-contiguous [C*8, ...] aliasing the SAME arena (slot p at p*slot_numel)
-        gate_up = self.kv_arena.as_strided((C * slots_per_cell, 2 * I, H), (slot_numel, H, 1))
-        down = self.kv_arena.as_strided((C * slots_per_cell, H, I), (slot_numel, I, 1), gu_numel)
-        self.cache.attach_external_pool(gate_up, down, list(self.allocator.expert_slot_ids()))
+        # expert view: [C, spc, ...] — slot p at cell p//spc, row p%spc (dense in cell; tail padding
+        # at cell end in padded mode).  Uniform strides per dim; the cache indexes via divmod.
+        gate_up = self.kv_arena.as_strided((C, slots_per_cell, 2 * I, H), (cell_numel, slot_numel, H, 1))
+        down = self.kv_arena.as_strided((C, slots_per_cell, H, I), (cell_numel, slot_numel, I, 1),
+                                        gu_numel)
+        self.cache.attach_external_pool(gate_up, down, list(self.allocator.expert_slot_ids()),
+                                        slots_per_cell=slots_per_cell)
         self.num_slots = self.cache.num_slots            # view length (physical id space)
         print(f"[unified-pager] arena {C} cells×{cell_numel*itemsize>>20}MiB = {C*cell_numel*itemsize/(1<<30):.1f} GiB | "
               f"expert_cells={expert_cells} ({self.allocator.expert_slots} slots) | "
@@ -292,7 +323,7 @@ class OffloadEngine:
         self._time_model = True                 # CUDA event 计时整步 model forward
         self.runtime.time_segments = True       # 打开 MoE 段 + attention 段
         self._switch_ms = 0.0
-        keys = ("forward", "attention", "expert_compute", "miss_fetch", "prefetch_sync", "other")
+        keys = ("forward", "attention", "cpu_attention", "expert_compute", "miss_fetch", "prefetch_sync", "other")
         self._bd = {ph: {"steps": 0, **{k: 0.0 for k in keys}} for ph in ("prefill", "decode", "mixed")}
 
     def _accum_breakdown(self, is_prefill) -> None:
@@ -304,7 +335,7 @@ class OffloadEngine:
             fwd = ev[0].elapsed_time(ev[1])
         ph = "mixed" if is_prefill is None else ("prefill" if is_prefill else "decode")
         b = self._bd[ph]; b["steps"] += 1; b["forward"] += fwd
-        seg_keys = ("attention", "expert_compute", "miss_fetch", "prefetch_sync")
+        seg_keys = ("attention", "cpu_attention", "expert_compute", "miss_fetch", "prefetch_sync")
         for k in seg_keys:
             b[k] += segs.get(k, 0.0)
         b["other"] += max(0.0, fwd - sum(segs.get(k, 0.0) for k in seg_keys))
@@ -365,7 +396,7 @@ class OffloadEngine:
         # 保留每个 running seq 的全部剩余 block 需求(它还会边生成边占 KV);只有 FINISHED seq 释放的 KV
         # 才是真正可回收的。max_tokens 是长度上界 -> 保守,永不过度 grow。
         headroom = sum(max(0, (s.num_prompt_tokens + s.max_tokens + block_size - 1) // block_size - len(s.block_table))
-                       for s in self.scheduler.running)
+                       for s in self.scheduler.running if not s.cpu_lane)
         n = min(self.target_expert_cells - allocator.expert_cells,
                 max(0, len(block_manager.free_block_ids) - headroom - self.cyclic_kv_reserve) // blocks_per_cell)
         if n <= 0:
@@ -398,19 +429,53 @@ class OffloadEngine:
         free = len(block_manager.free_block_ids)
         # running 未来还要用的 KV(不能动); low = 这之上再留 buffer 给 admission
         headroom = sum(max(0, (s.num_prompt_tokens + s.max_tokens + block_size - 1) // block_size - len(s.block_table))
-                       for s in self.scheduler.running)
+                       for s in self.scheduler.running if not s.cpu_lane)   # cpu-lane seqs用 0 GPU KV
         low = headroom + self.adaptive_buffer
         high = low + 3 * blocks_per_cell                     # 滞后带防震荡
         if free < low and allocator.expert_cells > self.adaptive_min_cells:
             self.cache.unpin_all()
             self.shrink_cap(1)                               # KV 紧 -> expert 让位给 admission(保 batch/prefill)
         elif free > high and not self.scheduler.waiting:
+            # not waiting 是对的:深过载时 free 水位只在波间瞬时冲高,此时 grow 会在下一个 prefill
+            # 波被迫立刻 shrink 回来(thrash)。曾尝试去掉该闸门(F3),adaptive 反而 962→1015。
+            # K 实验 hit 不动的真因是池满、无 free KV 可 grow,不是这个闸门。
             grown, _ = self.grow_cap(1)                      # KV 闲 -> 变 expert 提命中
             if grown:
                 L = self.cfg["num_hidden_layers"]
                 self.cache.topk_per_layer = (self.cache.num_slots if self.global_pool
                                              else min(self.cache.num_slots // L, allocator.expert_slots // L))
                 self._cap_peak_cells = max(self._cap_peak_cells, allocator.expert_cells)
+
+    # -- CPU lane: migration + lifecycle hooks -------------------------------
+    def _cpu_lane_step_hooks(self, seqs: "list[Sequence]") -> None:
+        """Per-step (after postprocess): migrate just-prefilled long seqs to the CPU lane; free
+        the stores of finished CPU-lane seqs.  Migration = D2H the seq's GPU KV blocks into a
+        pinned contiguous store, then deallocate its GPU blocks (the unified pager / adaptive
+        controller can then flip those cells to expert slots)."""
+        lane = self.cpu_lane
+        for seq in seqs:
+            if seq.cpu_lane:
+                if seq.is_finished:
+                    lane.free_seq(seq.seq_id)
+                continue
+            if seq.status != SequenceStatus.RUNNING or seq.num_cached_tokens != seq.num_prompt_tokens:
+                continue                                   # mid-prefill, or already decoding
+            # exactly-once point: num_cached == num_prompt happens right after the prefill step
+            # (next decode step it is prompt+1).  Migrate the seq's prompt KV host-side now.
+            if seq.num_prompt_tokens < self.cpu_lane_min_ctx:
+                continue
+            ctx_cap = -(-(seq.num_prompt_tokens + seq.max_tokens + 1) // self.block_size) \
+                * self.block_size
+            if not lane.can_host(ctx_cap):
+                continue                                   # budget exhausted: stay on GPU
+            L = self.cfg["num_hidden_layers"]
+            lane.migrate(seq.seq_id,
+                         [self._kv_k_view(l) for l in range(L)],
+                         [self._kv_v_view(l) for l in range(L)],
+                         list(seq.block_table), seq.num_prompt_tokens, ctx_cap)
+            self.scheduler.block_manager.deallocate(seq)
+            seq.num_cached_tokens = seq.num_tokens       # deallocate zeroes the cursor; restore it
+            seq.cpu_lane = True
 
     # -- per-step tensor prep (mirrors ModelRunner.prepare_{prefill,decode}) ---
     def _prepare_prefill(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
@@ -443,14 +508,26 @@ class OffloadEngine:
 
     def _prepare_decode(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
         input_ids, positions, slot_mapping, context_lens = [], [], [], []
-        for seq in seqs:
+        cpu_rows, cpu_seq_ids = [], []
+        gpu_seqs = []
+        for i, seq in enumerate(seqs):
             input_ids.append(seq.last_token)
             positions.append(len(seq) - 1)
-            context_lens.append(len(seq))
-            slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
-        block_tables = self._block_tables(seqs)
+            if seq.cpu_lane:
+                # CPU lane: no GPU KV store (slot -1 = store_kvcache skips), attention runs
+                # host-side; GPU-side block_tables/context_lens cover only GPU rows.
+                cpu_rows.append(i)
+                cpu_seq_ids.append(seq.seq_id)
+                slot_mapping.append(-1)
+            else:
+                context_lens.append(len(seq))
+                slot_mapping.append(seq.block_table[-1] * self.block_size + seq.last_block_num_tokens - 1)
+                gpu_seqs.append(seq)
+        block_tables = self._block_tables(gpu_seqs) if gpu_seqs else None
         set_context(False, slot_mapping=self._cuda(slot_mapping, torch.int32),
-                    context_lens=self._cuda(context_lens, torch.int32), block_tables=block_tables)
+                    context_lens=self._cuda(context_lens, torch.int32) if gpu_seqs else None,
+                    block_tables=block_tables,
+                    cpu_rows=cpu_rows or None, cpu_seq_ids=cpu_seq_ids or None)
         return self._cuda(input_ids, torch.int64), self._cuda(positions, torch.int64)
 
     def _prepare_mixed(self, seqs: "list[Sequence]") -> "tuple[torch.Tensor, torch.Tensor]":
@@ -517,6 +594,8 @@ class OffloadEngine:
         reset_context()
         before = [seq.num_completion_tokens for seq in seqs]     # snapshot to count real output tokens
         self.scheduler.postprocess(seqs, token_ids, is_prefill)
+        if self.cpu_lane is not None:
+            self._cpu_lane_step_hooks(seqs)
         # tokens actually emitted this step: decode seqs + seqs that just COMPLETED prefill; a
         # partial-prefill chunk emits nothing.  (For exclusive decode this equals len(seqs).)
         produced = sum(seq.num_completion_tokens > b for seq, b in zip(seqs, before))
@@ -536,6 +615,8 @@ class OffloadEngine:
         kv_util = len(block_manager.used_block_ids) / total_blocks
         demand_blocks = 0
         for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
+            if seq.cpu_lane:
+                continue                               # cpu-lane seqs consume no GPU KV
             demand_blocks += -(-(seq.num_prompt_tokens + max_tokens) // self.block_size)  # ceil(full budget)
         return kv_util, demand_blocks / total_blocks
 
