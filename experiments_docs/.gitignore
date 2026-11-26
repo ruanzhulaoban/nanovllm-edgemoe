@@ -1,0 +1,2 @@
+# Keep the small logs referenced by the reproducibility reports.
+!artifacts/**/*.log

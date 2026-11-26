@@ -64,3 +64,23 @@ See `bench.py` for benchmark.
 ## Star History
 
 [![Star History Chart](https://api.star-history.com/svg?repos=GeeeekExplorer/nano-vllm&type=Date)](https://www.star-history.com/#GeeeekExplorer/nano-vllm&Date)
+
+有。**你可以在本机亲自用 passphrase 解锁私钥，再让 Windows 的 `ssh-agent` 代为签名。** 这样我后续发起 SSH 连接时，如果工具进程能访问同一个 agent，就可以完成认证。你无需把 passphrase 发给我。
+
+在**本机 Windows PowerShell** 运行：
+
+```powershell
+Get-Service ssh-agent
+```
+
+如果服务已运行，直接执行下面三行。如果服务是 `Stopped` 或 `Disabled`，先在管理员 PowerShell 运行 `Set-Service ssh-agent -StartupType Manual` 和 `Start-Service ssh-agent`，然后回到你平时使用的 PowerShell。
+
+```powershell
+ssh-add "$env:USERPROFILE\.ssh\id_ed25519_lab"
+ssh-add -l
+ssh -o BatchMode=yes longjing-1 hostname
+```
+
+`ssh-add` 提示时，你自己在终端输入 passphrase。`ssh-add -l` 只列出已加载密钥的指纹。最后一条如果输出 `longjing-1`，就确认你的 PowerShell 可以通过 agent 完成非交互登录。然后告诉我“验证通过”即可，我可以再测试工具会话能否访问同一个 agent。上次的远端执行请求还需要你在授权提示里批准，agent 解决的是 SSH 认证这一步。
+
+如果你没有权限启动 Windows 服务，可以继续使用**已经登录的 VS Code 远端终端**。它已有可用的 SSH 会话，可以在那里执行 smoke test，无需重新解锁私钥。
