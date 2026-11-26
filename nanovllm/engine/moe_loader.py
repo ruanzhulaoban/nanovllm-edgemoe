@@ -76,6 +76,8 @@ def load_moe_model(model_path: str, device="cuda", dtype=torch.bfloat16, **kw):
     archs = json.load(open(os.path.join(model_path, "config.json")))["architectures"]
     if "Qwen3MoeForCausalLM" in archs:
         return load_qwen3_moe(model_path, device=device, dtype=dtype, **kw)
+    if kw.get("static_placement") is not None:
+        raise ValueError("static expert placement currently supports Qwen3-MoE checkpoints")
     if "DeepseekForCausalLM" in archs:
         return _load_deepseek(model_path, device=device, dtype=dtype, **kw)
     if "InstellaMoEForCausalLM" in archs:

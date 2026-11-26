@@ -55,7 +55,9 @@ class OffloadEngine:
                  kv_block_contiguous: bool = False, unified_pager: bool = False,
                  unified_total_cells: int | None = None, cpu_kv_gib: float | None = None,
                  cpu_lane_min_ctx: int | None = None,
-                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> None:
+                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
+                 static_placement: list[list[int]] | None = None,
+                 cpu_group_tokens: int = 128) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
         num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
@@ -64,6 +66,17 @@ class OffloadEngine:
         paged CPUKVPool (Stage A); with `cpu_lane_min_ctx=N` it instead enables the CPU LANE
         (Stage B): sequences whose prompt is >= N tokens migrate their KV host-side when prefill
         completes (freeing GPU KV for the unified pager) and decode-attend on CPU (AMX)."""
+        static_options = {}
+        if static_placement is not None:
+            if (unified_pager or unified_total_cells is not None or cpu_kv_gib is not None
+                    or cpu_lane_min_ctx is not None or quant is not None or num_slots is not None
+                    or topk_per_layer is not None or cpu_mem_limit_gib is not None or disk_latency_ms):
+                raise ValueError("static experts require fixed GPU KV and unquantized resident weights")
+            if torch.device(device).type != "cuda" or cpu_group_tokens <= 0:
+                raise ValueError("static experts require CUDA and a positive CPU group size")
+            static_options = dict(static_placement=static_placement, max_tokens=max_num_batched_tokens,
+                                  cpu_group_tokens=cpu_group_tokens)
+        self.static_experts = static_placement is not None
         self.device = device
         self.block_size = block_size
         self.chunked_prefill = chunked_prefill
@@ -100,7 +113,7 @@ class OffloadEngine:
         self.model, self.runtime, self.store, self.cache = load_moe_model(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
-            cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms)
+            cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, **static_options)
         self.model.eval()
         self.cfg = self.model.cfg
         self.dtype = dtype
@@ -108,6 +121,8 @@ class OffloadEngine:
         self.num_slots = self.cache.num_slots            # flat expert pool size (the cap↔KV knob)
 
         num_blocks = self._num_kv_blocks(gpu_memory_utilization, kv_mem_gib)
+        if self.static_experts and num_blocks < 1:
+            raise ValueError("static placement leaves less than one GPU KV block")
         if self.unified_pager:
             num_blocks = self._alloc_shared_arena(num_blocks)   # arena carves both pools; returns KV blocks
         else:
@@ -132,8 +147,9 @@ class OffloadEngine:
             block_manager = self.scheduler.block_manager
             total = self.allocator.C * self.allocator.blocks_per_cell
             block_manager.blocks += [Block(i) for i in range(len(block_manager.blocks), total)]
-        print(f"[harness] expert pool={self.num_slots} slots (decode top-{self.cache.topk_per_layer}"
-              f"/layer), KV pool={num_blocks} blocks "
+        expert_pool = (f"static GPU experts={self.num_slots}" if self.static_experts else
+                       f"expert pool={self.num_slots} slots (decode top-{self.cache.topk_per_layer}/layer)")
+        print(f"[harness] {expert_pool}, KV pool={num_blocks} blocks "
               f"({num_blocks * self._kv_block_bytes() / (1 << 30):.1f} GiB); "
               f"kv_total(empty pool)≈{self.kv_total_blocks:.0f} blocks", flush=True)
         # CPU lane knobs: Stage A = pool only (min_ctx None); Stage B = the live lane.
@@ -324,6 +340,8 @@ class OffloadEngine:
         self.runtime.time_segments = True       # 打开 MoE 段 + attention 段
         self._switch_ms = 0.0
         keys = ("forward", "attention", "cpu_attention", "expert_compute", "miss_fetch", "prefetch_sync", "other")
+        if self.static_experts:
+            keys += ("static_cpu_return_and_merge",)
         self._bd = {ph: {"steps": 0, **{k: 0.0 for k in keys}} for ph in ("prefill", "decode", "mixed")}
 
     def _accum_breakdown(self, is_prefill) -> None:
@@ -336,6 +354,8 @@ class OffloadEngine:
         ph = "mixed" if is_prefill is None else ("prefill" if is_prefill else "decode")
         b = self._bd[ph]; b["steps"] += 1; b["forward"] += fwd
         seg_keys = ("attention", "cpu_attention", "expert_compute", "miss_fetch", "prefetch_sync")
+        if self.static_experts:
+            seg_keys += ("static_cpu_return_and_merge",)
         for k in seg_keys:
             b[k] += segs.get(k, 0.0)
         b["other"] += max(0.0, fwd - sum(segs.get(k, 0.0) for k in seg_keys))
@@ -640,6 +660,8 @@ class OffloadEngine:
         """
         import random
         from nanovllm.sampling_params import SamplingParams
+        if self.static_experts and controller is not None:
+            raise ValueError("an HBM partition controller requires the existing offload mode")
         params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
         first_tok, finish, submit, completions = {}, {}, {}, {}
         prefill_start = {}                              # seq -> time it FIRST entered a prefill step
