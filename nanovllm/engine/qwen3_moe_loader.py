@@ -57,16 +57,22 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
 def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
                    gpu_cache_experts: int = 32, num_slots: int | None = None,
                    topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
-                   disk_latency_ms: float = 0.0, quant: str | None = None):
+                   disk_latency_ms: float = 0.0, quant: str | None = None,
+                   static_placement=None, max_tokens=32768, cpu_group_tokens=128):
     """Return (model, runtime, store, cache).  `model` is on `device` with base weights loaded and
     every layer's mlp.experts = OffloadedExperts (param-less, streamed from the store).  Pool size:
     give `num_slots` (flat pool) or `gpu_cache_experts` (per-layer cap → num_slots = cap * L)."""
     cfg = config_from_hf(model_path)
     num_layers = cfg["num_hidden_layers"]
-    runtime, store, cache = build_offload_runtime(
-        model_path, cfg, dtype, device, gpu_cache_experts=(None if num_slots is not None else gpu_cache_experts),
-        num_slots=num_slots, topk_per_layer=topk_per_layer,
-        cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant)
+    if static_placement is None:
+        runtime, store, cache = build_offload_runtime(
+            model_path, cfg, dtype, device, gpu_cache_experts=(None if num_slots is not None else gpu_cache_experts),
+            num_slots=num_slots, topk_per_layer=topk_per_layer,
+            cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant)
+    else:
+        from nanovllm.engine.static_experts import StaticExperts, build_static_runtime
+        runtime, store, cache, transfer = build_static_runtime(
+            model_path, cfg, dtype, device, static_placement, max_tokens, cpu_group_tokens)
 
     # 1) build the model skeleton on META (no memory); experts are a param-less placeholder.
     class _Stub(nn.Module):
@@ -78,8 +84,12 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
 
     # 2) wire the real offloaded experts per layer.
     for layer_id in range(num_layers):
-        model.model.layers[layer_id].mlp.experts = OffloadedExperts(
-            runtime, layer_id, cfg["num_experts"], cfg["hidden_size"], cfg["moe_intermediate_size"])
+        if static_placement is None:
+            experts = OffloadedExperts(
+                runtime, layer_id, cfg["num_experts"], cfg["hidden_size"], cfg["moe_intermediate_size"])
+        else:
+            experts = StaticExperts(runtime, store, layer_id, static_placement[layer_id], device, transfer)
+        model.model.layers[layer_id].mlp.experts = experts
 
     # 3) stream base (non-expert) weights -> GPU, assign into the meta model.
     non_expert = {}
@@ -103,7 +113,12 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
     stray = [name for name, param in model.named_parameters() if param.is_meta]
     assert not stray, f"{len(stray)} params still meta: {stray[:5]}"
 
-    print(f"[qwen3-loader] loaded base ({len(non_expert)} tensors) + {num_layers} offloaded MoE layers "
-          f"(pool {cache.num_slots} slots, decode top-{cache.topk_per_layer}/layer "
-          f"of {cfg['num_experts']})", flush=True)
+    if static_placement is None:
+        print(f"[qwen3-loader] loaded base ({len(non_expert)} tensors) + {num_layers} offloaded MoE layers "
+              f"(pool {cache.num_slots} slots, decode top-{cache.topk_per_layer}/layer "
+              f"of {cfg['num_experts']})", flush=True)
+    else:
+        store._handles.clear()
+        print(f"[qwen3-loader] loaded {num_layers} static MoE layers, {cache.num_slots} GPU experts",
+              flush=True)
     return model, runtime, store, cache
