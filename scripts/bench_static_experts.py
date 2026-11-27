@@ -63,7 +63,28 @@ def main():
     parser.add_argument("--gpu-mem-util", type=float, default=0.9)
     parser.add_argument("--chunked-prefill", action="store_true")
     parser.add_argument("--breakdown", action="store_true")
+    parser.add_argument("--online-window-steps", type=int)
+    parser.add_argument("--online-decay", type=float)
+    parser.add_argument("--online-decode-weight", type=float)
+    parser.add_argument("--online-min-heat", type=float)
+    parser.add_argument("--online-min-gain", type=float)
+    parser.add_argument("--online-min-residency-steps", type=int, default=8)
+    parser.add_argument("--online-spare-slot", action="store_true")
     args = parser.parse_args()
+    online_parameters = (args.online_window_steps, args.online_decay, args.online_decode_weight,
+                         args.online_min_heat, args.online_min_gain)
+    online_config = None
+    if any(value is not None for value in online_parameters) or args.online_spare_slot:
+        if args.mode != "serve" or any(value is None for value in online_parameters):
+            parser.error("online serving requires all five online policy parameters")
+        from nanovllm.engine.online_experts import OnlineExpertConfig
+        try:
+            online_config = OnlineExpertConfig(
+                *online_parameters, min_residency_steps=args.online_min_residency_steps,
+                spare_slot=args.online_spare_slot,
+            )
+        except ValueError as error:
+            parser.error(str(error))
     prompts = json.loads(args.prompts.read_text(encoding="utf-8"))
     if not prompts or any(not prompt for prompt in prompts) or args.gen <= 0:
         parser.error("provide nonempty calibration or serving prompts and a positive --gen")
@@ -88,7 +109,8 @@ def main():
     if profile["model_config"] != model_cfg:
         parser.error("placement was calibrated against a different model config")
     engine = OffloadEngine(args.model, static_placement=profile["placement"],
-                           cpu_group_tokens=args.cpu_group_tokens, **options)
+                           cpu_group_tokens=args.cpu_group_tokens,
+                           online_expert_config=online_config, **options)
     if args.breakdown:
         engine.enable_breakdown()
     result = engine.run_batch(prompts, args.gen, measure_coverage=True, step_log=True)
