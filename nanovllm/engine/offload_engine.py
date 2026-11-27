@@ -57,7 +57,7 @@ class OffloadEngine:
                  cpu_lane_min_ctx: int | None = None,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
                  static_placement: list[list[int]] | None = None,
-                 cpu_group_tokens: int = 128) -> None:
+                 cpu_group_tokens: int = 128, online_expert_config=None) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
         num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
@@ -67,6 +67,8 @@ class OffloadEngine:
         (Stage B): sequences whose prompt is >= N tokens migrate their KV host-side when prefill
         completes (freeing GPU KV for the unified pager) and decode-attend on CPU (AMX)."""
         static_options = {}
+        if online_expert_config is not None and static_placement is None:
+            raise ValueError("online expert replacement requires an initial placement")
         if static_placement is not None:
             if (unified_pager or unified_total_cells is not None or cpu_kv_gib is not None
                     or cpu_lane_min_ctx is not None or quant is not None or num_slots is not None
@@ -75,7 +77,7 @@ class OffloadEngine:
             if torch.device(device).type != "cuda" or cpu_group_tokens <= 0:
                 raise ValueError("static experts require CUDA and a positive CPU group size")
             static_options = dict(static_placement=static_placement, max_tokens=max_num_batched_tokens,
-                                  cpu_group_tokens=cpu_group_tokens)
+                                  cpu_group_tokens=cpu_group_tokens, online_config=online_expert_config)
         self.static_experts = static_placement is not None
         self.device = device
         self.block_size = block_size
@@ -115,6 +117,7 @@ class OffloadEngine:
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
             cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, **static_options)
         self.model.eval()
+        self.online_experts = getattr(self.runtime, "online_experts", None)
         self.cfg = self.model.cfg
         self.dtype = dtype
         self.sampler = Sampler()
@@ -345,7 +348,10 @@ class OffloadEngine:
         self._bd = {ph: {"steps": 0, **{k: 0.0 for k in keys}} for ph in ("prefill", "decode", "mixed")}
 
     def _accum_breakdown(self, is_prefill) -> None:
-        torch.cuda.synchronize()
+        if self.online_experts is None:
+            torch.cuda.synchronize()
+        else:
+            torch.cuda.current_stream(self.device).synchronize()
         segs = self.runtime.flush_segments()    # {attention, expert_compute, miss_fetch, prefetch_sync}
         fwd = 0.0
         ev = getattr(self, "_model_events", None)
@@ -592,6 +598,11 @@ class OffloadEngine:
     def _step(self) -> "tuple[list[Sequence], bool | None, int, int]":
         seqs, is_prefill = self.scheduler.schedule()   # is_prefill=None -> mixed (chunked prefill) step
         num_tokens = sum(s.num_scheduled_tokens for s in seqs)   # before postprocess resets it to 0
+        if self.online_experts is not None:
+            self.online_experts.decode_rows = (
+                sum(s.num_scheduled_tokens for s in seqs if not s.is_prefill)
+                if is_prefill is None else (0 if is_prefill else num_tokens)
+            )
         if is_prefill is None:                          # mixed
             input_ids, positions = self._prepare_mixed(seqs)
         else:
@@ -720,7 +731,10 @@ class OffloadEngine:
             hits_before = self.runtime.hit_total
             t_step = time.perf_counter()
             seqs, is_prefill, num_tokens, produced = self._step()
-            torch.cuda.synchronize()
+            if self.online_experts is None:
+                torch.cuda.synchronize()
+            else:
+                torch.cuda.current_stream(self.device).synchronize()
             now = time.perf_counter()
             if is_prefill is None:                    # mixed (chunked prefill) step: decode + prefill chunk
                 mixed_s += now - t_step
@@ -768,6 +782,8 @@ class OffloadEngine:
                 if seq.is_finished:
                     finish[seq.seq_id] = now
                     completions[seq.seq_id] = list(seq.completion_token_ids)
+            if self.online_experts is not None:
+                self.online_experts.advance(self.runtime.static_metrics)
             if self.auto_grow_on and is_prefill is False:
                 self._auto_grow_decode()               # decode 中途: 已释放的 KV -> expert cache 提命中
             if self.cyclic_on:

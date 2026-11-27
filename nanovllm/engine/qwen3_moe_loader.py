@@ -58,7 +58,7 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
                    gpu_cache_experts: int = 32, num_slots: int | None = None,
                    topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
                    disk_latency_ms: float = 0.0, quant: str | None = None,
-                   static_placement=None, max_tokens=32768, cpu_group_tokens=128):
+                   static_placement=None, max_tokens=32768, cpu_group_tokens=128, online_config=None):
     """Return (model, runtime, store, cache).  `model` is on `device` with base weights loaded and
     every layer's mlp.experts = OffloadedExperts (param-less, streamed from the store).  Pool size:
     give `num_slots` (flat pool) or `gpu_cache_experts` (per-layer cap → num_slots = cap * L)."""
@@ -72,7 +72,7 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
     else:
         from nanovllm.engine.static_experts import StaticExperts, build_static_runtime
         runtime, store, cache, transfer = build_static_runtime(
-            model_path, cfg, dtype, device, static_placement, max_tokens, cpu_group_tokens)
+            model_path, cfg, dtype, device, static_placement, max_tokens, cpu_group_tokens, online_config)
 
     # 1) build the model skeleton on META (no memory); experts are a param-less placeholder.
     class _Stub(nn.Module):
@@ -88,7 +88,8 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
             experts = OffloadedExperts(
                 runtime, layer_id, cfg["num_experts"], cfg["hidden_size"], cfg["moe_intermediate_size"])
         else:
-            experts = StaticExperts(runtime, store, layer_id, static_placement[layer_id], device, transfer)
+            experts = StaticExperts(runtime, store, layer_id, static_placement[layer_id], device,
+                                    transfer, getattr(runtime, "online_experts", None))
         model.model.layers[layer_id].mlp.experts = experts
 
     # 3) stream base (non-expert) weights -> GPU, assign into the meta model.
