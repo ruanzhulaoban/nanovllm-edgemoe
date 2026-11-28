@@ -57,21 +57,24 @@ def test_online_replace_preserves_routes(spare_slot):
     def read(layer, expert):
         return *(torch.full((4, 4), 0.025 * (expert + 1)) for _ in range(3)), None
     store = SimpleNamespace(num_experts=2, _read_disk=read)
-    transfer = ActivationTransfer(4, 4, torch.float32, "cuda", 2)
+    transfer = ActivationTransfer(4, 4, torch.bfloat16, "cuda", 2)
     experts = StaticExperts(runtime, store, 0, [0], "cuda", transfer, controller)
-    hidden = torch.ones((4, 4), device="cuda")
+    hidden = torch.ones((4, 4), device="cuda", dtype=torch.bfloat16)
     ids = torch.ones((4, 1), dtype=torch.long, device="cuda")
-    coefficients = torch.ones((4, 1), device="cuda")
+    coefficients = torch.ones((4, 1), device="cuda", dtype=torch.bfloat16)
+    assert all(w.dtype == torch.float32 for w in experts.cpu_weights[0])
+    assert all(w.dtype == torch.bfloat16 for w in controller.staging)
     controller.decode_rows = 4
 
     expected = experts(hidden, ids, coefficients)
     torch.cuda.current_stream().synchronize()
     controller.advance(transfer.metrics)
     assert experts.gpu_ids == ({0} if spare_slot else set())
-    torch.testing.assert_close(experts(hidden, ids, coefficients), expected)
+    torch.testing.assert_close(experts(hidden, ids, coefficients), expected, rtol=0.02, atol=0)
     controller.stream.synchronize()
     torch.cuda.current_stream().synchronize()
     controller.advance(transfer.metrics)
     assert experts.gpu_ids == {1}
-    torch.testing.assert_close(experts(hidden, ids, coefficients), expected)
+    assert all(w.dtype == torch.bfloat16 for w in experts.gpu_weights[1])
+    torch.testing.assert_close(experts(hidden, ids, coefficients), expected, rtol=0.02, atol=0)
     assert transfer.metrics["expert_replacements"] == 1

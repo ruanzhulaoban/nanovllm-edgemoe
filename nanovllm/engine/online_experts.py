@@ -71,8 +71,8 @@ class OnlineExpertController:
         self.layers.append(layer)
         if self.staging is not None or not layer.gpu_ids:
             return
-        weights = layer.cpu_weights[0]
-        self.staging = tuple(torch.empty_like(w, pin_memory=True) for w in weights)
+        weights = next(iter(layer.gpu_weights.values()))
+        self.staging = tuple(torch.empty_like(w, device="cpu", pin_memory=True) for w in weights)
         if self.config.spare_slot:
             self.spare = tuple(torch.empty_like(w, device=layer.on_gpu.device) for w in weights)
 
