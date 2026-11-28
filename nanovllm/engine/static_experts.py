@@ -59,7 +59,8 @@ def expert_contributions(
     gate_up: torch.Tensor,
     down: torch.Tensor,
 ) -> torch.Tensor:
-    gate, up = F.linear(hidden_states.index_select(0, token_rows), gate_up).chunk(2, dim=-1)
+    inputs = hidden_states.index_select(0, token_rows).to(gate_up.dtype)
+    gate, up = F.linear(inputs, gate_up).chunk(2, dim=-1)
     values = F.linear(F.silu(gate) * up, down)
     return values * routing_weights.to(values.dtype).unsqueeze(-1)
 
@@ -79,8 +80,10 @@ class StaticExperts(nn.Module):
         for expert in range(store.num_experts):
             gate, up, down, _ = store._read_disk(layer, expert)
             target = device if online is None and expert in self.gpu_ids else "cpu"
+            dtype = torch.float32 if online is not None else gate.dtype
             # Own the weights independently of the checkpoint mmap.
-            self.weights.append((torch.cat((gate, up)).to(target), down.to(target, copy=True)))
+            self.weights.append((torch.cat((gate, up)).to(device=target, dtype=dtype),
+                                 down.to(device=target, dtype=dtype, copy=True)))
         self.on_gpu = torch.tensor(
             [e in self.gpu_ids for e in range(store.num_experts)], device=device
         )
@@ -88,7 +91,8 @@ class StaticExperts(nn.Module):
         if online is not None:
             self.cpu_weights = self.weights
             self.gpu_weights = {
-                expert: tuple(weight.to(device) for weight in self.cpu_weights[expert])
+                expert: tuple(weight.to(device=device, dtype=transfer.inputs.dtype)
+                              for weight in self.cpu_weights[expert])
                 for expert in gpu_ids
             }
             self.resident_since = dict.fromkeys(gpu_ids, 0)
@@ -132,7 +136,7 @@ class StaticExperts(nn.Module):
                 )
                 transfer.metrics["cpu_expert_batches"] += 1
                 transfer.metrics["cpu_expert_tokens"] += count
-                transfer.metrics["activation_h2d_bytes"] += values.numel() * values.element_size()
+                transfer.metrics["activation_h2d_bytes"] += values.numel() * output.element_size()
                 # Stable sorting gives the same token order as the CPU nonzero above.
                 for start in range(0, count, transfer.group_tokens):
                     stop = min(start + transfer.group_tokens, count)
