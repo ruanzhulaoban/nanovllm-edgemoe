@@ -589,6 +589,23 @@ class OffloadedExperts(nn.Module):
         self.layer_id = layer_id
         self.num_experts = num_experts
 
+    cache_routing_strength = 0.0
+
+    def routing_residency(self):
+        """Capture the logical HBM residency snapshot for an exclusive decode step."""
+        context = get_context()
+        if context.is_prefill is not False or getattr(context, "mixed", False):
+            return None
+        prefetcher = self.runtime.prefetcher
+        if prefetcher is not None and prefetcher.enabled:
+            raise RuntimeError("cache-aware routing requires expert prefetch to be disabled")
+        cache = self.runtime.cache
+        resident = cache.resident_expert_ids(self.layer_id)
+        if not resident or len(resident) == self.num_experts:
+            return None
+        return torch.tensor([i in resident for i in range(self.num_experts)],
+                            dtype=torch.bool, device=cache.device)
+
     def _expert_mlp(self, tokens: "torch.Tensor", gate_up: "torch.Tensor",
                     down: "torch.Tensor") -> "torch.Tensor":
         gate, up = F.linear(tokens, gate_up).chunk(2, dim=-1)  # [T, 2*inter] -> gate, up (one cuBLAS GEMM)

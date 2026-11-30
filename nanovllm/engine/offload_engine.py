@@ -55,7 +55,8 @@ class OffloadEngine:
                  kv_block_contiguous: bool = False, unified_pager: bool = False,
                  unified_total_cells: int | None = None, cpu_kv_gib: float | None = None,
                  cpu_lane_min_ctx: int | None = None,
-                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16) -> None:
+                 device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
+                 cache_routing_strength: float = 0.0) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
         num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
@@ -100,7 +101,8 @@ class OffloadEngine:
         self.model, self.runtime, self.store, self.cache = load_moe_model(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
-            cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms)
+            cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms,
+            cache_routing_strength=cache_routing_strength)
         self.model.eval()
         self.cfg = self.model.cfg
         self.dtype = dtype

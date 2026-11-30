@@ -71,11 +71,15 @@ def _load_deepseek(model_path: str, device, dtype, gpu_cache_experts, num_slots,
     return model, runtime, store, cache
 
 
-def load_moe_model(model_path: str, device="cuda", dtype=torch.bfloat16, **kw):
+def load_moe_model(model_path: str, device="cuda", dtype=torch.bfloat16, *,
+                   cache_routing_strength: float = 0.0, **kw):
     """Dispatch on the checkpoint's architecture.  Returns (model, runtime, store, cache)."""
     archs = json.load(open(os.path.join(model_path, "config.json")))["architectures"]
     if "Qwen3MoeForCausalLM" in archs:
-        return load_qwen3_moe(model_path, device=device, dtype=dtype, **kw)
+        return load_qwen3_moe(model_path, device=device, dtype=dtype,
+                              cache_routing_strength=cache_routing_strength, **kw)
+    if cache_routing_strength != 0.0:
+        raise ValueError("cache-aware routing currently supports Qwen3-MoE only")
     if "DeepseekForCausalLM" in archs:
         return _load_deepseek(model_path, device=device, dtype=dtype, **kw)
     if "InstellaMoEForCausalLM" in archs:

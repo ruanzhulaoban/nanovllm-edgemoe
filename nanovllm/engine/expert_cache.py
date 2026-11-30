@@ -223,6 +223,9 @@ class ExpertCacheManager:
         """Is ``(layer_id, expert_id)`` currently resident in a slot?"""
         return (layer_id, expert_id) in self._key_slot
 
+    def resident_expert_ids(self, layer_id: int) -> set[int]:
+        return {self._slot_key[slot][1] for slot in self._layer_slots.get(layer_id, ())}
+
     def slot_of(self, layer_id: int, expert_id: int) -> int:
         """Slot holding ``(layer_id, expert_id)``.  KeyError if not resident."""
         return self._key_slot[(layer_id, expert_id)]

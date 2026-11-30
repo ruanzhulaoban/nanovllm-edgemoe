@@ -6,9 +6,17 @@ sys.modules.setdefault("flash_attn", types.SimpleNamespace(
 
 import torch
 import torch.nn.functional as F
-from nanovllm.models.qwen3_moe import Qwen3MoeSparseMoeBlock
+from nanovllm.models.qwen3_moe import Qwen3MoeSparseMoeBlock, cache_aware_topk
 
 torch.manual_seed(0)
+
+
+def test_cache_aware_routing_preserves_anchor_and_unbiased_weights():
+    probabilities = torch.tensor([[0.40, 0.30, 0.29, 0.01], [0.95, 0.03, 0.02, 0.00]])
+    resident = torch.tensor([False, False, True, True])
+    weights, indices = cache_aware_topk(probabilities, resident, top_k=2, strength=0.2)
+    assert indices.tolist() == [[0, 2], [0, 1]]
+    torch.testing.assert_close(weights, probabilities.gather(-1, indices))
 
 
 def naive_moe(x, gate_w, gu, dn, top_k, norm):

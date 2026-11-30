@@ -57,10 +57,13 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
 def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
                    gpu_cache_experts: int = 32, num_slots: int | None = None,
                    topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
-                   disk_latency_ms: float = 0.0, quant: str | None = None):
+                   disk_latency_ms: float = 0.0, quant: str | None = None,
+                   cache_routing_strength: float = 0.0):
     """Return (model, runtime, store, cache).  `model` is on `device` with base weights loaded and
     every layer's mlp.experts = OffloadedExperts (param-less, streamed from the store).  Pool size:
     give `num_slots` (flat pool) or `gpu_cache_experts` (per-layer cap → num_slots = cap * L)."""
+    if not 0.0 <= cache_routing_strength <= 1.0:
+        raise ValueError("cache_routing_strength must be between zero and one")
     cfg = config_from_hf(model_path)
     num_layers = cfg["num_hidden_layers"]
     runtime, store, cache = build_offload_runtime(
@@ -80,6 +83,7 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
     for layer_id in range(num_layers):
         model.model.layers[layer_id].mlp.experts = OffloadedExperts(
             runtime, layer_id, cfg["num_experts"], cfg["hidden_size"], cfg["moe_intermediate_size"])
+        model.model.layers[layer_id].mlp.experts.cache_routing_strength = cache_routing_strength
 
     # 3) stream base (non-expert) weights -> GPU, assign into the meta model.
     non_expert = {}
