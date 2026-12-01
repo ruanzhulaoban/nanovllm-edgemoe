@@ -143,6 +143,15 @@ class ExpertCacheManager:
         self.hits: int = 0        # admit() calls that found the expert already resident
         self.misses: int = 0      # admit() calls that had to load the expert
         self.swap_ins: int = 0    # CPU->GPU weight loads issued (== misses in backed mode)
+        self.expert_payloads = None
+        self.compact_slot_numel = 0
+        self.protect_route_ratio = None
+        self.protected_rows = 0
+        self.routed_rows = 0
+        self.dense_protection_bytes = 0
+        self.dense_protection_loads = 0
+        self.dense_protection_scratch = None
+        self.compressed_payload_bytes = 0
         self.evictions: int = 0   # residents dropped to make room
 
         # -- optional swap-stream fetch timing (diagnostic; off by default) ----------------------
@@ -222,9 +231,6 @@ class ExpertCacheManager:
     def contains(self, layer_id: int, expert_id: int) -> bool:
         """Is ``(layer_id, expert_id)`` currently resident in a slot?"""
         return (layer_id, expert_id) in self._key_slot
-
-    def resident_expert_ids(self, layer_id: int) -> set[int]:
-        return {self._slot_key[slot][1] for slot in self._layer_slots.get(layer_id, ())}
 
     def slot_of(self, layer_id: int, expert_id: int) -> int:
         """Slot holding ``(layer_id, expert_id)``.  KeyError if not resident."""
@@ -445,16 +451,22 @@ class ExpertCacheManager:
         then dequant into the bf16 slot with the fused kernel.  Per-stream staging avoids cross-stream
         clobber; within one stream all ops are ordered so a dequant always finishes before the next load
         on that stream overwrites the staging."""
-        gate, up, down, scale = self.store.read_expert(layer_id, expert_id)
         gate_up, down_pool = self._slot_views(slot)
-        inter = gate.shape[0]
         stream_index = self._stream_idx(layer_id)
         stream_ctx = torch.cuda.stream(self.streams[stream_index]) if self.streams else _nullctx()
         timing = self.time_swaps and self.streams
+        payloads = self.expert_payloads
+        if payloads is None:
+            gate, up, down, scale = self.store.read_expert(layer_id, expert_id)
+            inter = gate.shape[0]
         with stream_ctx:
             if timing:                                               # bracket this load's swap-stream work
                 start_event = torch.cuda.Event(enable_timing=True); start_event.record()
-            if scale is None:                                          # ---- bf16
+            if self.compact_slot_numel:
+                self.compressed_payload_bytes += payloads.copy_compact(layer_id, expert_id, gate_up)
+            elif payloads is not None:
+                self.compressed_payload_bytes += payloads.copy_into(layer_id, expert_id, gate_up, down_pool)
+            elif scale is None:                                        # ---- bf16
                 gate_up[:inter].copy_(gate, non_blocking=True)
                 gate_up[inter:].copy_(up, non_blocking=True)
                 down_pool.copy_(down, non_blocking=True)

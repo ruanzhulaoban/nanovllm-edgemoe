@@ -56,7 +56,7 @@ class OffloadEngine:
                  unified_total_cells: int | None = None, cpu_kv_gib: float | None = None,
                  cpu_lane_min_ctx: int | None = None,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
-                 cache_routing_strength: float = 0.0) -> None:
+                 expert_payload_dir: str | None = None, compact_expert_residency: bool = False) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
         num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
@@ -102,8 +102,12 @@ class OffloadEngine:
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
             cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms,
-            cache_routing_strength=cache_routing_strength)
+            expert_payload_dir=expert_payload_dir)
         self.model.eval()
+        if compact_expert_residency:
+            if not self.unified_pager or self.cache.expert_payloads is None:
+                raise ValueError("compact expert residency requires encoded weights and unified paging")
+            self.cache.compact_slot_numel = self.cache.expert_payloads.configure_compact()
         self.cfg = self.model.cfg
         self.dtype = dtype
         self.sampler = Sampler()
@@ -221,9 +225,14 @@ class OffloadEngine:
         H, I = cfg["hidden_size"], cfg["moe_intermediate_size"]
         gu_numel = 2 * I * H                       # gate_up per slot
         slot_numel = gu_numel + H * I             # + down  == 3*I*H  (9 MiB bf16)
+        compact = self.cache.compact_slot_numel
+        if compact:
+            slot_numel = compact
         block_numel = 2 * L * self.block_size * kvh * hd    # block-contiguous (24 MiB bf16)
         itemsize = self.dtype.itemsize
-        alloc = SuperCellAllocator(num_cells=1, slot_bytes=slot_numel * itemsize, block_bytes=block_numel * itemsize)
+        geometry = dict(max_cell_bytes=0, padded_blocks_per_cell=3) if compact else {}
+        alloc = SuperCellAllocator(num_cells=1, slot_bytes=slot_numel * itemsize,
+                                   block_bytes=block_numel * itemsize, **geometry)
         slots_per_cell, blocks_per_cell = alloc.slots_per_cell, alloc.blocks_per_cell
         cell_numel = alloc.cell_bytes // itemsize
         expert_cells = alloc.cells_for_slots(self.num_slots)              # ceil(num_slots/8)
@@ -234,7 +243,8 @@ class OffloadEngine:
         else:
             kv_cells = max(1, target_kv_blocks // blocks_per_cell)                    # floor to whole cells
             C = expert_cells + kv_cells
-        self.allocator = SuperCellAllocator(C, slot_numel * itemsize, block_numel * itemsize, expert_cells=expert_cells)
+        self.allocator = SuperCellAllocator(C, slot_numel * itemsize, block_numel * itemsize,
+                                            expert_cells=expert_cells, **geometry)
         self._init_expert_cells = expert_cells       # 构造时的边界(min-cap 地板);批次/config 间重置到此
         self.allocator.check_invariants()
 
@@ -247,9 +257,14 @@ class OffloadEngine:
         self._wire_kv_layers(lambda lid: self.kv_cache[:, 0, lid], lambda lid: self.kv_cache[:, 1, lid])
         # expert view: [C, spc, ...] — slot p at cell p//spc, row p%spc (dense in cell; tail padding
         # at cell end in padded mode).  Uniform strides per dim; the cache indexes via divmod.
-        gate_up = self.kv_arena.as_strided((C, slots_per_cell, 2 * I, H), (cell_numel, slot_numel, H, 1))
-        down = self.kv_arena.as_strided((C, slots_per_cell, H, I), (cell_numel, slot_numel, I, 1),
-                                        gu_numel)
+        if compact:
+            gate_up = self.kv_arena.as_strided((C, slots_per_cell, compact),
+                                                (cell_numel, slot_numel, 1))
+            down = gate_up
+        else:
+            gate_up = self.kv_arena.as_strided((C, slots_per_cell, 2 * I, H), (cell_numel, slot_numel, H, 1))
+            down = self.kv_arena.as_strided((C, slots_per_cell, H, I), (cell_numel, slot_numel, I, 1),
+                                            gu_numel)
         self.cache.attach_external_pool(gate_up, down, list(self.allocator.expert_slot_ids()),
                                         slots_per_cell=slots_per_cell)
         self.num_slots = self.cache.num_slots            # view length (physical id space)
@@ -626,7 +641,8 @@ class OffloadEngine:
     def run_batch(self, prompts: "list[list[int]]", max_tokens: int, measure_coverage: bool = False,
                   sample_interval: float = 1.0, rate: float | None = None, seed: int = 0,
                   step_log: bool = False, rate_schedule: "list[tuple[float, float]] | None" = None,
-                  on_step=None, controller=None, gen_lengths: "list[int] | None" = None) -> dict:
+                  on_step=None, controller=None, gen_lengths: "list[int] | None" = None,
+                  arrival_offsets_s: "list[float] | None" = None) -> dict:
         """Submit prompts and drive to completion, returning timings + a load timeseries.
 
         `rate` (requests/s) makes arrivals a Poisson process (exponential inter-arrival times); a
@@ -640,12 +656,14 @@ class OffloadEngine:
         `on_step(step_row, t_rel)` is called after every engine step with the live telemetry row (the
         controller's input); it fires regardless of step_log.
         """
+        import math
         import random
         from nanovllm.sampling_params import SamplingParams
         params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
         first_tok, finish, submit, completions = {}, {}, {}, {}
         prefill_start = {}                              # seq -> time it FIRST entered a prefill step
         self.cache.swap_ins = 0
+        self.cache.compressed_payload_bytes = 0
         self.store.reset_stats()
         coverage = self.runtime.coverage = [] if measure_coverage else None
         prefill_s = decode_s = mixed_s = 0.0
@@ -672,6 +690,13 @@ class OffloadEngine:
                 clock += rng.expovariate(active_rate) if active_rate > 0 else 1e9
             elif rate:
                 clock += rng.expovariate(rate)          # exponential inter-arrival (Poisson process)
+        if arrival_offsets_s is not None:
+            if (rate is not None or rate_schedule is not None
+                    or len(arrival_offsets_s) != len(prompts)
+                    or any(not math.isfinite(t) or t < 0 for t in arrival_offsets_s)
+                    or list(arrival_offsets_s) != sorted(arrival_offsets_s)):
+                raise ValueError("supply one sorted, finite, nonnegative arrival offset per prompt")
+            arrivals = arrival_offsets_s
         pending = list(zip(arrivals, prompts, range(len(prompts))))   # (arrival, prompt, index), in order
 
         torch.cuda.synchronize()
@@ -685,7 +710,7 @@ class OffloadEngine:
                 seq_params = (params if gen_lengths is None
                               else SamplingParams(max_tokens=int(gen_lengths[idx]), ignore_eos=True))
                 seq = Sequence(list(token_ids), seq_params)
-                submit[seq.seq_id] = now
+                submit[seq.seq_id] = now if arrival_offsets_s is None else start_time + arrivals[idx]
                 self.scheduler.add(seq)
 
         admit_due(start_time)                           # t=0 arrivals (all of them in burst mode)
@@ -779,6 +804,9 @@ class OffloadEngine:
             "decode_tp": decode_tokens / (decode_s + mixed_s) if (decode_s + mixed_s) > 0 else 0.0,
             "e2e_tp": decode_tokens / makespan if makespan > 0 else 0.0,      # end-to-end tokens/s
             "swaps": self.cache.swap_ins, "disk_misses": self.store.disk_misses,
+            "expert_payload_bytes": (self.cache.compressed_payload_bytes
+                                     if self.cache.expert_payloads is not None
+                                     else self.cache.swap_ins * self.store.bytes_per_expert()),
             "makespan": makespan,
             "num_blocks": self.num_kvcache_blocks,
             "coverage": (sum(coverage) / len(coverage)) if coverage else None,

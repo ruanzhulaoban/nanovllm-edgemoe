@@ -589,23 +589,6 @@ class OffloadedExperts(nn.Module):
         self.layer_id = layer_id
         self.num_experts = num_experts
 
-    cache_routing_strength = 0.0
-
-    def routing_residency(self):
-        """Capture the logical HBM residency snapshot for an exclusive decode step."""
-        context = get_context()
-        if context.is_prefill is not False or getattr(context, "mixed", False):
-            return None
-        prefetcher = self.runtime.prefetcher
-        if prefetcher is not None and prefetcher.enabled:
-            raise RuntimeError("cache-aware routing requires expert prefetch to be disabled")
-        cache = self.runtime.cache
-        resident = cache.resident_expert_ids(self.layer_id)
-        if not resident or len(resident) == self.num_experts:
-            return None
-        return torch.tensor([i in resident for i in range(self.num_experts)],
-                            dtype=torch.bool, device=cache.device)
-
     def _expert_mlp(self, tokens: "torch.Tensor", gate_up: "torch.Tensor",
                     down: "torch.Tensor") -> "torch.Tensor":
         gate, up = F.linear(tokens, gate_up).chunk(2, dim=-1)  # [T, 2*inter] -> gate, up (one cuBLAS GEMM)
@@ -736,10 +719,47 @@ class OffloadedExperts(nn.Module):
             tok_slice[expert_id] = (running_offset, running_offset + counts[expert_id])
             running_offset += counts[expert_id]
 
+        protected = None
+        if cache.protect_route_ratio is not None:
+            cutoff = top_k_weights.amax(dim=1, keepdim=True) * cache.protect_route_ratio
+            protected = (top_k_weights >= cutoff).reshape(-1)[order].tolist()
+            cache.routed_rows += len(protected)
+            cache.protected_rows += sum(protected)
+
         def emit(expert_id: int, gate_up: "torch.Tensor", down: "torch.Tensor") -> None:
             start, end = tok_slice[expert_id]
             token_idx, k_pos = sorted_tok[start:end], sorted_k_pos[start:end]
-            expert_out = self._expert_mlp(hidden_states[token_idx], gate_up, down)
+            if protected is not None:
+                flags = protected[start:end]
+                if any(flags):
+                    gate, up, dense_down, scale = cache.store.read_expert(layer, expert_id)
+                    if scale is not None:
+                        raise RuntimeError("routing protection requires BF16 source weights")
+                    if cache.dense_protection_scratch is None:
+                        cache.dense_protection_scratch = (
+                            torch.empty((2 * gate.shape[0], gate.shape[1]), device=final.device, dtype=gate.dtype),
+                            torch.empty_like(dense_down, device=final.device),
+                        )
+                    fused, dense = cache.dense_protection_scratch
+                    a, b = fused.chunk(2)
+                    for dst, src in zip((a, b, dense), (gate, up, dense_down)):
+                        dst.copy_(src, non_blocking=True)
+                        cache.dense_protection_bytes += src.numel() * src.element_size()
+                    cache.dense_protection_loads += 1
+                    for flag in (True, False):
+                        positions = [i for i, value in enumerate(flags) if value == flag]
+                        if not positions:
+                            continue
+                        rows, cols = token_idx[positions], k_pos[positions]
+                        inputs = hidden_states[rows]
+                        out = (self._expert_mlp(inputs, fused, dense) if flag
+                               else cache.expert_payloads.compact_mlp(inputs, gate_up))
+                        final.index_add_(0, rows, (out * top_k_weights[rows, cols, None]).to(final.dtype))
+                    return
+            if cache.compact_slot_numel:
+                expert_out = cache.expert_payloads.compact_mlp(hidden_states[token_idx], gate_up)
+            else:
+                expert_out = self._expert_mlp(hidden_states[token_idx], gate_up, down)
             weight = top_k_weights[token_idx, k_pos].unsqueeze(-1)
             final.index_add_(0, token_idx, (expert_out * weight).to(final.dtype))
 
@@ -759,7 +779,7 @@ class OffloadedExperts(nn.Module):
         if hits:
             for expert_id in hits:
                 cache.admit(layer, expert_id)        # hit accounting + LRU touch (no DMA)
-            capacity = self.runtime.grouped_capacity
+            capacity = None if cache.compact_slot_numel else self.runtime.grouped_capacity
             if capacity == "auto":                       # adapt C to THIS layer's token distribution
                 capacity = self._auto_capacity([counts[expert_id] for expert_id in hits])
                 if capacity > self.runtime.grouped_max_capacity:  # big per-expert GEMMs: eager is efficient

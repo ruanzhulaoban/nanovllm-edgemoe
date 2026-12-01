@@ -22,7 +22,7 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
                           gpu_cache_experts: int | None = None, num_slots: int | None = None,
                           topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
                           disk_latency_ms: float = 0.0, quant: str | None = None,
-                          layer_offset: int = 0):
+                          layer_offset: int = 0, expert_payload_dir=None):
     """Build (runtime, store, cache) for a pure-GPU expert-offload run.
 
     Pool sizing: give EITHER `num_slots` (the flat pool size, the native knob) OR `gpu_cache_experts`
@@ -47,29 +47,38 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
         num_slots=num_slots, num_layers=num_layers, num_experts=num_experts,
         policy=EvictionPolicy.ALL_LAYER_TOPK, topk_per_layer=topk_per_layer,
         hidden=hidden, moe_inter=moe_inter, dtype=dtype, device=torch.device(device), store=store)
-    store.init_ram_tier()                        # build + warm the host-RAM tier after pools exist
+    if expert_payload_dir is None:
+        store.init_ram_tier()
+    else:
+        from nanovllm.engine.expert_payload import ExpertPayloads
+        cache.expert_payloads = ExpertPayloads(expert_payload_dir, num_layers, num_experts,
+                                               hidden, moe_inter)
     # prefetcher is off by default; enable with runtime.prefetcher.enabled = True (needs phase-aware
     # LAYER_STREAMING so a whole layer's prefetched working set stays resident).
-    runtime = MoERuntime(cache, act_fn=nn.SiLU(), prefetcher=Prefetcher(cache, num_layers=num_layers))
+    prefetcher = Prefetcher(cache, num_layers=num_layers) if expert_payload_dir is None else None
+    runtime = MoERuntime(cache, act_fn=nn.SiLU(), prefetcher=prefetcher)
     return runtime, store, cache
 
 
 def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
                    gpu_cache_experts: int = 32, num_slots: int | None = None,
                    topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
-                   disk_latency_ms: float = 0.0, quant: str | None = None,
-                   cache_routing_strength: float = 0.0):
+                   disk_latency_ms: float = 0.0, quant: str | None = None, expert_payload_dir=None):
     """Return (model, runtime, store, cache).  `model` is on `device` with base weights loaded and
     every layer's mlp.experts = OffloadedExperts (param-less, streamed from the store).  Pool size:
     give `num_slots` (flat pool) or `gpu_cache_experts` (per-layer cap → num_slots = cap * L)."""
-    if not 0.0 <= cache_routing_strength <= 1.0:
-        raise ValueError("cache_routing_strength must be between zero and one")
+    if expert_payload_dir is not None and (
+        dtype != torch.bfloat16 or torch.device(device).type != "cuda" or quant is not None
+        or cpu_mem_limit_gib is not None or disk_latency_ms
+    ):
+        raise ValueError("expert payloads require CUDA BF16 with the complete payload in host RAM")
     cfg = config_from_hf(model_path)
     num_layers = cfg["num_hidden_layers"]
     runtime, store, cache = build_offload_runtime(
         model_path, cfg, dtype, device, gpu_cache_experts=(None if num_slots is not None else gpu_cache_experts),
         num_slots=num_slots, topk_per_layer=topk_per_layer,
-        cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant)
+        cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant,
+        expert_payload_dir=expert_payload_dir)
 
     # 1) build the model skeleton on META (no memory); experts are a param-less placeholder.
     class _Stub(nn.Module):
@@ -83,7 +92,6 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
     for layer_id in range(num_layers):
         model.model.layers[layer_id].mlp.experts = OffloadedExperts(
             runtime, layer_id, cfg["num_experts"], cfg["hidden_size"], cfg["moe_intermediate_size"])
-        model.model.layers[layer_id].mlp.experts.cache_routing_strength = cache_routing_strength
 
     # 3) stream base (non-expert) weights -> GPU, assign into the meta model.
     non_expert = {}
