@@ -142,19 +142,88 @@ def sensitivity(args):
         write_json(args.out, dict(geometry=geometry, trials=results))
 
 
+def configure_residency(engine, args, initial_layout):
+    preload = None
+    if args.unified_expert_lookup:
+        if args.initial_dense_cells or not args.preload_profile:
+            raise ValueError("unified lookup starts with a fully dense preloaded expert region")
+        args.initial_dense_cells = engine.allocator.expert_cells
+        engine.cache.unified_dense_rows = 0
+    if args.initial_dense_cells:
+        if args.protect_route_ratio is None or not args.adaptive:
+            raise ValueError("mixed residency requires protection and adaptive partitioning")
+        engine.configure_mixed_residency(args.initial_dense_cells, unified_lookup=args.unified_expert_lookup)
+        initial_layout.update(slots=engine.cache.num_slots, dense_slots=len(engine.cache.dense_free),
+                              dense_cells=args.initial_dense_cells)
+    if args.preload_profile:
+        import time
+        profile = json.loads(args.preload_profile.read_text())["protection_profile"]
+        started = time.perf_counter()
+        entries = [(int(layer), int(expert), counts) for layer, experts in profile.items()
+                   for expert, counts in experts.items()]
+        dense_capacity = len(engine.cache.dense_free)
+        compact_capacity = engine.cache.num_slots
+        for metric, capacity, load in (
+            ("dense_steps", dense_capacity, engine.cache.protected_weights),
+            ("compact_steps", compact_capacity, engine.cache.admit),
+        ):
+            ranked = sorted(entries, key=lambda row: (-row[2][metric], -row[2]["compact_steps"], row[0], row[1]))
+            for layer, expert, counts in ranked[:capacity]:
+                if counts[metric]:
+                    load(layer, expert)
+        torch.cuda.synchronize()
+        preload = dict(seconds=time.perf_counter() - started,
+                       dense_bytes=engine.cache.dense_protection_bytes,
+                       compact_bytes=engine.cache.compressed_payload_bytes)
+        engine.cache.dense_protection_bytes = 0
+        engine.cache.dense_protection_loads = 0
+    return preload
+
+
 def replay(args):
     data = json.loads(args.workload.read_text())
     prompts, arrivals, lengths = (data[k] for k in ("prompts", "arrival_offsets_s", "gen_lengths"))
     engine = OffloadEngine(str(args.model), gpu_cache_experts=args.cap, kv_mem_gib=args.kv_gib,
-                           max_num_seqs=len(prompts), max_num_batched_tokens=args.token_budget,
+                           max_num_seqs=min(len(prompts), args.max_seqs) if args.max_seqs else len(prompts),
+                           max_num_batched_tokens=args.token_budget, chunked_prefill=args.chunked_prefill,
                            unified_pager=True, expert_payload_dir=args.payload,
                            compact_expert_residency=args.compact, unified_total_cells=args.arena_cells)
     initial_layout = dict(slots=engine.allocator.expert_slots, kv_blocks=engine.num_kvcache_blocks,
                           arena_bytes=engine.allocator.total_bytes)
     configure_protection(engine, args)
+    if args.skip_unused_compact:
+        if args.protect_route_ratio is None:
+            raise ValueError("skipping unused factors requires route protection")
+        engine.cache.skip_unused_compact = True
+    if args.trace_admits:
+        if args.payload is not None:
+            raise ValueError("admission tracing is intended for the original dense baseline")
+        engine.cache.admit_trace = []
+    if args.trace_dense_access:
+        if args.protect_route_ratio is None:
+            raise ValueError("dense access tracing requires a protection ratio")
+        engine.cache.dense_access_trace = []
+    preload = configure_residency(engine, args, initial_layout)
+    if args.profile_protection:
+        if args.protect_route_ratio is None:
+            raise ValueError("expert profiling requires a protection ratio")
+        engine.cache.protection_profile = defaultdict(
+            lambda: defaultdict(lambda: dict(dense_steps=0, compact_steps=0))
+        )
+    if args.layer_route_counts:
+        if not args.compact:
+            raise ValueError("layer route counts require compact residency")
+        engine.cache.layer_route_counts = {
+            phase: defaultdict(lambda: dict(steps=0, needed=0, hits=0, dense_loads=0, compact_loads=0))
+            for phase in ("prefill", "decode", "mixed")
+        }
     if args.adaptive:
         engine.enable_adaptive()
     timestamps = defaultdict(list)
+    progress_path = args.out.with_name(args.out.stem + ".progress.json")
+    completed = set()
+    steps_done = 0
+    last_checkpoint = 0.0
     seqs = []
     step = engine._step
 
@@ -164,10 +233,25 @@ def replay(args):
         return result
 
     def observe(row, timestamp):
+        nonlocal steps_done, last_checkpoint
+        steps_done += 1
         for seq in seqs:
             marks = timestamps[seq.seq_id]
             if seq.num_completion_tokens > len(marks):
                 marks.append(timestamp)
+            if seq.is_finished:
+                completed.add(seq.seq_id)
+        if steps_done == 1 or timestamp - last_checkpoint >= args.progress_interval_s:
+            write_json(progress_path, dict(
+                complete=False, elapsed_s=timestamp, steps=steps_done,
+                total_requests=len(prompts), completed_requests=len(completed),
+                generated_tokens=sum(map(len, timestamps.values())),
+                requests_with_output=sum(bool(marks) for marks in timestamps.values()),
+                last_step=row, peak_vram_mib=max(readings, default=None),
+                expert_cache_loads=engine.cache.swap_ins,
+                dense_protection_loads=engine.cache.dense_protection_loads,
+            ))
+            last_checkpoint = timestamp
 
     engine._step = capture_step
     prefix_rows = {}
@@ -224,8 +308,10 @@ def replay(args):
 
     worker = threading.Thread(target=collect_vram, daemon=True)
     worker.start()
+    write_json(progress_path, dict(complete=False, elapsed_s=0, steps=0,
+                                  completed_requests=0, total_requests=len(prompts), generated_tokens=0))
     try:
-        result = engine.run_batch(prompts, max(lengths), gen_lengths=lengths, step_log=True,
+        result = engine.run_batch(prompts, max(lengths), gen_lengths=lengths, step_log=not args.summary_only,
                                   on_step=observe, arrival_offsets_s=arrivals)
     finally:
         monitor.terminate()
@@ -246,11 +332,28 @@ def replay(args):
     result["token_timestamps_s"] = timestamps
     result["peak_torch_allocated_bytes"] = torch.cuda.max_memory_allocated()
     result["initial_layout"] = initial_layout
+    if args.trace_admits:
+        result["admit_trace"] = engine.cache.admit_trace
+        if sum(not hit for _, _, hit in engine.cache.admit_trace) != result["swaps"]:
+            raise RuntimeError("admission trace does not account for all swaps")
+    if args.trace_dense_access:
+        result["dense_access_trace"] = engine.cache.dense_access_trace
+    if preload is not None:
+        result["preload"] = preload
+    if args.initial_dense_cells:
+        result["mixed_trajectory"] = engine.mixed_trajectory
+    if args.unified_expert_lookup:
+        result["unified_dense_rows"] = engine.cache.unified_dense_rows
+    if args.profile_protection:
+        result["protection_profile"] = engine.cache.protection_profile
+    if args.layer_route_counts:
+        result["layer_route_counts"] = engine.cache.layer_route_counts
     if args.protect_route_ratio is not None:
         cache = engine.cache
         result["route_protection"] = dict(ratio=args.protect_route_ratio, protected_rows=cache.protected_rows,
                                           routed_rows=cache.routed_rows, dense_bytes=cache.dense_protection_bytes,
-                                          dense_loads=cache.dense_protection_loads)
+                                          dense_loads=cache.dense_protection_loads,
+                                          dense_hits=cache.dense_protection_hits)
         result["expert_payload_bytes"] += cache.dense_protection_bytes
     result["peak_vram_mib"] = max(readings)
     if args.breakdown:
@@ -279,7 +382,14 @@ def replay(args):
                 probability_delta_abs_mean=statistics.mean(abs(row["probability_delta"]) for row in rows),
                 positions_by_request=[[seq, pos, row] for (seq, pos), row in sorted(prefix_rows.items())],
             )
+    if args.summary_only:
+        for field in ("steps", "token_timestamps_s", "completions"):
+            result.pop(field, None)
     write_json(args.out, result)
+    write_json(progress_path, dict(complete=True, elapsed_s=result["makespan"], steps=steps_done,
+                                  total_requests=len(prompts), completed_requests=len(completed),
+                                  generated_tokens=sum(map(len, timestamps.values())),
+                                  peak_vram_mib=result["peak_vram_mib"]))
 
 
 def quality(args):
@@ -292,6 +402,8 @@ def quality(args):
                            max_num_seqs=8, unified_pager=True, expert_payload_dir=args.payload,
                            compact_expert_residency=args.compact, unified_total_cells=args.arena_cells)
     configure_protection(engine, args)
+    initial_layout = {}
+    preload = configure_residency(engine, args, initial_layout)
     if args.adaptive:
         engine.enable_adaptive()
     tokenizer = AutoTokenizer.from_pretrained(str(args.model))
@@ -301,7 +413,8 @@ def quality(args):
         summary = {task: dict(n=len(group), correct=sum(group), accuracy=sum(group) / len(group))
                    for task in {s["task"] for s in scores}
                    if (group := [s["correct"] for s in scores if s["task"] == task])}
-        write_json(args.out, dict(summary=summary, per_request=scores, complete=len(scores) == len(rows)))
+        write_json(args.out, dict(summary=summary, per_request=scores, complete=len(scores) == len(rows),
+                                      initial_layout=initial_layout, preload=preload))
 
     for task, batch in groupby(rows, key=lambda row: row["task"]):
         batch = list(batch)
@@ -369,14 +482,32 @@ def main():
         command.add_argument("--compact", action="store_true")
         command.add_argument("--arena-cells", type=int)
         command.add_argument("--protect-route-ratio", type=float)
+        command.add_argument("--preload-profile", type=Path)
+        command.add_argument("--unified-expert-lookup", action="store_true")
+        command.add_argument("--initial-dense-cells", type=int, default=0)
     serving = commands.choices["replay"]
     serving.add_argument("--token-budget", type=int, default=8192)
+    serving.add_argument("--max-seqs", type=int, help="cap active sequences independently of trace length")
+    serving.add_argument("--chunked-prefill", action="store_true")
+    serving.add_argument("--summary-only", action="store_true", help="omit engine step and token traces")
+    serving.add_argument("--progress-interval-s", type=float, default=30,
+                         help="minimum elapsed seconds between atomic progress snapshots")
     serving.add_argument("--breakdown", action="store_true")
     serving.add_argument("--prefix-logits", type=Path)
     serving.add_argument("--compare-prefix", action="store_true")
+    serving.add_argument("--profile-protection", action="store_true")
+    serving.add_argument("--trace-dense-access", action="store_true")
+    serving.add_argument("--trace-admits", action="store_true")
+    serving.add_argument("--skip-unused-compact", action="store_true")
+    serving.add_argument("--layer-route-counts", action="store_true")
     args = parser.parse_args()
     if args.command == "replay" and args.compare_prefix and not args.prefix_logits:
         parser.error("--compare-prefix requires --prefix-logits")
+    if args.command == "replay" and args.max_seqs is not None and args.max_seqs < 1:
+        parser.error("--max-seqs must be positive")
+    if args.command == "replay" and (not math.isfinite(args.progress_interval_s)
+                                     or args.progress_interval_s <= 0):
+        parser.error("--progress-interval-s must be finite and positive")
     if args.command == "prepare" and len(args.ratios) != 3:
         parser.error("prepare requires three ratios in gate/up/down order")
     torch.set_num_threads(8)

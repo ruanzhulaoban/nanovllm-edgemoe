@@ -151,6 +151,9 @@ class ExpertCacheManager:
         self.dense_protection_bytes = 0
         self.dense_protection_loads = 0
         self.dense_protection_scratch = None
+        self.dense_residents = OrderedDict()
+        self.dense_free = []
+        self.dense_protection_hits = 0
         self.compressed_payload_bytes = 0
         self.evictions: int = 0   # residents dropped to make room
 
@@ -286,6 +289,9 @@ class ExpertCacheManager:
         """
         key = (layer_id, expert_id)
         slot = self._key_slot.get(key)
+        trace = getattr(self, "admit_trace", None)
+        if trace is not None:
+            trace.append((layer_id, expert_id, slot is not None))
         if slot is not None:                       # ---- hit
             self.hits += 1
             self.touch(layer_id, expert_id)
@@ -621,6 +627,35 @@ class ExpertCacheManager:
         self.num_slots -= len(slot_ids)               # usable pool shrank
         if hasattr(self, "_base_free_ids"):
             self._base_free_ids = [s for s in self._base_free_ids if s not in sset]
+
+    def protected_weights(self, layer: int, expert: int):
+        key = layer, expert
+        resident = self.dense_residents.pop(key, None)
+        if resident is not None:
+            self.dense_residents[key] = resident
+            self.dense_protection_hits += 1
+            return resident[1], resident[2]
+        gate, up, down, scale = self.store.read_expert(layer, expert)
+        if scale is not None:
+            raise RuntimeError("routing protection requires BF16 source weights")
+        if self.dense_free or self.dense_residents:
+            resident = (self.dense_free.pop() if self.dense_free
+                        else self.dense_residents.popitem(last=False)[1])
+            self.dense_residents[key] = resident
+            _, fused, dense = resident
+        else:
+            if self.dense_protection_scratch is None:
+                self.dense_protection_scratch = (
+                    torch.empty_like(gate, device=self.device).repeat(2, 1),
+                    torch.empty_like(down, device=self.device),
+                )
+            fused, dense = self.dense_protection_scratch
+        a, b = fused.chunk(2)
+        for dst, src in zip((a, b, dense), (gate, up, down)):
+            dst.copy_(src, non_blocking=True)
+            self.dense_protection_bytes += src.numel() * src.element_size()
+        self.dense_protection_loads += 1
+        return fused, dense
 
     def flush(self) -> None:
         """Evict every (unpinned) resident, returning the pool to all-free.  Raises if any pinned."""

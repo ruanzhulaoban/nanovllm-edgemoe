@@ -694,6 +694,9 @@ class OffloadedExperts(nn.Module):
         decode_prefetch_on = bool(prefetcher is not None and prefetcher.enabled and not is_prefill
                                   and prefetcher.decode_prefetch_n > 0)
         prefetch_on = prefill_prefetch_on or decode_prefetch_on
+        unified_lookup = hasattr(cache, "ensure_compact_slots")
+        if unified_lookup:
+            prefetch_on = False
 
         # routing histogram (one GPU->CPU sync) -> the experts this step needs
         top_k = top_k_index.shape[1]
@@ -721,50 +724,101 @@ class OffloadedExperts(nn.Module):
 
         protected = None
         if cache.protect_route_ratio is not None:
+            seg = self.runtime.seg_start()
             cutoff = top_k_weights.amax(dim=1, keepdim=True) * cache.protect_route_ratio
             protected = (top_k_weights >= cutoff).reshape(-1)[order].tolist()
+            self.runtime.seg_end("protection_mask_sync", seg)
             cache.routed_rows += len(protected)
             cache.protected_rows += sum(protected)
+            profile = getattr(cache, "protection_profile", None)
+            if profile is not None:
+                for expert_id, (start, end) in tok_slice.items():
+                    flags = protected[start:end]
+                    entry = profile[layer][expert_id]
+                    entry["dense_steps"] += int(any(flags))
+                    entry["compact_steps"] += int(not all(flags))
 
-        def emit(expert_id: int, gate_up: "torch.Tensor", down: "torch.Tensor") -> None:
+        def emit(expert_id: int, gate_up: "torch.Tensor", down: "torch.Tensor", *, use_dense=False) -> None:
             start, end = tok_slice[expert_id]
             token_idx, k_pos = sorted_tok[start:end], sorted_k_pos[start:end]
-            if protected is not None:
+            if protected is not None and not unified_lookup:
                 flags = protected[start:end]
                 if any(flags):
-                    gate, up, dense_down, scale = cache.store.read_expert(layer, expert_id)
-                    if scale is not None:
-                        raise RuntimeError("routing protection requires BF16 source weights")
-                    if cache.dense_protection_scratch is None:
-                        cache.dense_protection_scratch = (
-                            torch.empty((2 * gate.shape[0], gate.shape[1]), device=final.device, dtype=gate.dtype),
-                            torch.empty_like(dense_down, device=final.device),
-                        )
-                    fused, dense = cache.dense_protection_scratch
-                    a, b = fused.chunk(2)
-                    for dst, src in zip((a, b, dense), (gate, up, dense_down)):
-                        dst.copy_(src, non_blocking=True)
-                        cache.dense_protection_bytes += src.numel() * src.element_size()
-                    cache.dense_protection_loads += 1
+                    seg = self.runtime.seg_start()
+                    fused, dense = cache.protected_weights(layer, expert_id)
+                    self.runtime.seg_end("protected_weight_acquire", seg)
                     for flag in (True, False):
                         positions = [i for i, value in enumerate(flags) if value == flag]
                         if not positions:
                             continue
+                        seg = self.runtime.seg_start()
                         rows, cols = token_idx[positions], k_pos[positions]
                         inputs = hidden_states[rows]
+                        self.runtime.seg_end("row_gather", seg)
+                        seg = self.runtime.seg_start()
                         out = (self._expert_mlp(inputs, fused, dense) if flag
                                else cache.expert_payloads.compact_mlp(inputs, gate_up))
+                        self.runtime.seg_end("dense_mlp" if flag else "compact_mlp", seg)
+                        seg = self.runtime.seg_start()
                         final.index_add_(0, rows, (out * top_k_weights[rows, cols, None]).to(final.dtype))
+                        self.runtime.seg_end("row_merge", seg)
                     return
-            if cache.compact_slot_numel:
-                expert_out = cache.expert_payloads.compact_mlp(hidden_states[token_idx], gate_up)
+            seg = self.runtime.seg_start()
+            inputs = hidden_states[token_idx]
+            self.runtime.seg_end("row_gather", seg)
+            seg = self.runtime.seg_start()
+            use_compact = cache.compact_slot_numel and not use_dense
+            if use_compact:
+                expert_out = cache.expert_payloads.compact_mlp(inputs, gate_up)
             else:
-                expert_out = self._expert_mlp(hidden_states[token_idx], gate_up, down)
+                expert_out = self._expert_mlp(inputs, gate_up, down)
+            self.runtime.seg_end("compact_mlp" if use_compact else "dense_mlp", seg)
+            seg = self.runtime.seg_start()
             weight = top_k_weights[token_idx, k_pos].unsqueeze(-1)
             final.index_add_(0, token_idx, (expert_out * weight).to(final.dtype))
+            self.runtime.seg_end("row_merge", seg)
 
-        hits = [expert_id for expert_id in needed if cache.contains(layer, expert_id)]
-        misses = [expert_id for expert_id in needed if not cache.contains(layer, expert_id)]
+        layer_counts = getattr(cache, "layer_route_counts", None)
+        if layer_counts is not None:
+            swaps_before = cache.swap_ins
+            dense_before = cache.dense_protection_loads
+        dense_only = []
+        dense_hits = []
+        if unified_lookup:
+            if protected is None:
+                raise RuntimeError("unified expert lookup needs a protection rule")
+            dense_hits = [expert_id for expert_id in needed if (layer, expert_id) in cache.dense_residents]
+            dense_hit_set = set(dense_hits)
+            dense_misses = [expert_id for expert_id, (start, end) in tok_slice.items()
+                            if expert_id not in dense_hit_set and any(protected[start:end])]
+            dense_only = dense_hits + dense_misses
+            cache.unified_dense_rows += sum(counts[expert_id] for expert_id in dense_only)
+            self.runtime.hit_total += len(dense_hits)
+            for expert_id in dense_only:
+                seg = self.runtime.seg_start()
+                weights = cache.protected_weights(layer, expert_id)
+                self.runtime.seg_end("miss_fetch", seg)
+                seg = self.runtime.seg_start()
+                emit(expert_id, *weights, use_dense=True)
+                self.runtime.seg_end("expert_compute", seg)
+            if len(dense_only) < len(needed):
+                cache.ensure_compact_slots()
+        elif getattr(cache, "skip_unused_compact", False) and protected is not None:
+            dense_only = [expert_id for expert_id, (start, end) in tok_slice.items()
+                          if all(protected[start:end])]
+        dense_only_set = set(dense_only)
+        hits = [expert_id for expert_id in needed
+                if expert_id not in dense_only_set and cache.contains(layer, expert_id)]
+        misses = [expert_id for expert_id in needed
+                  if expert_id not in dense_only_set and not cache.contains(layer, expert_id)]
+        trace = getattr(cache, "dense_access_trace", None)
+        if trace is not None and protected is not None:
+            compact_misses = set(misses)
+            for expert_id, (start, end) in tok_slice.items():
+                flags = protected[start:end]
+                if any(flags):
+                    trace.append((layer, expert_id, is_prefill, (layer, expert_id) in cache.dense_residents,
+                                  all(flags) and expert_id in compact_misses))
         self.runtime.hit_total += len(hits)               # true hit count (needed AND resident)
 
         # prefetched experts are resident but their DMA may still be in flight on the swap stream;
@@ -823,6 +877,12 @@ class OffloadedExperts(nn.Module):
                 self.runtime.seg_end("expert_compute", seg)
                 cache.unpin(slot)
 
+        if dense_only and not unified_lookup:
+            seg = self.runtime.seg_start()
+            for expert_id in dense_only:
+                emit(expert_id, None, None)
+            self.runtime.seg_end("expert_compute", seg)
+
         # record this layer's routing and speculatively prefetch the NEXT layer (full-layer streaming,
         # DMA on the swap stream, no sync) so it overlaps the next layer's attention/norm compute.
         if prefetch_on:
@@ -832,4 +892,12 @@ class OffloadedExperts(nn.Module):
             else:
                 prefetcher.prefetch_ahead_decode(layer)   # decode: 最热 min(N, 驻留预算) 个
 
+        if layer_counts is not None:
+            phase = "prefill" if is_prefill is True else "decode" if is_prefill is False else "mixed"
+            row = layer_counts[phase][layer]
+            row["steps"] += 1
+            row["needed"] += len(needed)
+            row["hits"] += len(hits) + len(dense_hits)
+            row["dense_loads"] += cache.dense_protection_loads - dense_before
+            row["compact_loads"] += cache.swap_ins - swaps_before
         return final

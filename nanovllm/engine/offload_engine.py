@@ -273,6 +273,78 @@ class OffloadEngine:
               f"kv_cells={kv_cells} ({self.allocator.kv_blocks} blocks)", flush=True)
         return self.allocator.kv_blocks
 
+    def configure_mixed_residency(self, dense_cells: int, *, unified_lookup: bool = False):
+        limit = self.allocator.expert_cells - int(not unified_lookup)
+        if not self.cache.compact_slot_numel or not 0 < dense_cells <= limit:
+            raise ValueError("mixed residency requires compact weights and both kinds of expert cells")
+        self.dense_cells = set()
+        self.mixed_trajectory = []
+        self._mixed_steps = 0
+        self._mixed_previous = (0, 0)
+        for cell in self.allocator.expert_cell_list()[-dense_cells:]:
+            self._make_dense_cell(cell)
+        if unified_lookup:
+            self.cache.ensure_compact_slots = self._ensure_compact_slots
+
+    def _ensure_compact_slots(self):
+        if self.cache.num_slots:
+            return
+        cell = max(self.dense_cells)
+        torch.cuda.synchronize()
+        self._remove_dense_cell(cell)
+        self.cache.add_free_slots(self.allocator.cell_slots(cell))
+        self.cache.topk_per_layer = (self.cache.num_slots if self.global_pool
+                                    else max(1, self.cache.num_slots // self.cfg["num_hidden_layers"]))
+
+    def _make_dense_cell(self, cell):
+        cache = self.cache
+        cache.remove_slots(self.allocator.cell_slots(cell))
+        cfg = self.cfg
+        h, i = cfg["hidden_size"], cfg["moe_intermediate_size"]
+        cell_numel = self.allocator.cell_bytes // self.dtype.itemsize
+        width = 3 * h * i
+        count = cell_numel // width
+        matrix = self.kv_arena.narrow(0, cell * cell_numel, count * width).view(count, width)
+        cache.dense_free.extend((cell, row[:2*h*i].view(2*i, h), row[2*h*i:].view(h, i))
+                                for row in matrix)
+        self.dense_cells.add(cell)
+
+    def _remove_dense_cell(self, cell):
+        cache = self.cache
+        cache.dense_free[:] = [slot for slot in cache.dense_free if slot[0] != cell]
+        for key in [key for key, slot in cache.dense_residents.items() if slot[0] == cell]:
+            del cache.dense_residents[key]
+        self.dense_cells.remove(cell)
+
+    def _rebalance_mixed(self):
+        self._mixed_steps += 1
+        cache = self.cache
+        dense = len(self.dense_cells)
+        compact = self.allocator.expert_cells - dense
+        if self._mixed_steps % 8 == 0:
+            previous_dense, previous_compact = self._mixed_previous
+            current = cache.dense_protection_bytes, cache.compressed_payload_bytes
+            self._mixed_previous = current
+            dense_pressure = (current[0] - previous_dense) / max(dense, 1)
+            compact_pressure = (current[1] - previous_compact) / max(compact, 1)
+            if compact > 1 and dense_pressure > 1.25 * compact_pressure:
+                cell = next((c for c in reversed(self.allocator.expert_cell_list())
+                             if c not in self.dense_cells and not any(
+                                 s in cache._pinned for s in self.allocator.cell_slots(c))), None)
+                if cell is not None:
+                    torch.cuda.synchronize()
+                    self._make_dense_cell(cell)
+            elif dense > 1 and compact_pressure > 1.25 * dense_pressure:
+                cell = max(self.dense_cells)
+                torch.cuda.synchronize()
+                self._remove_dense_cell(cell)
+                cache.add_free_slots(self.allocator.cell_slots(cell))
+            cache.topk_per_layer = (cache.num_slots if self.global_pool
+                                    else max(1, cache.num_slots // self.cfg["num_hidden_layers"]))
+        row = (self._mixed_steps, len(self.dense_cells),
+               self.allocator.expert_cells - len(self.dense_cells), self.allocator.kv_cells)
+        self.mixed_trajectory.append(row)
+
     def grow_cap(self, n_cells: int = 1) -> "tuple[list[int], list[int]]":
         """Flip up to `n_cells` FREE KV super-cells (ANYWHERE -- per-cell state, not just the top) into
         expert slots.  A cell is eligible iff its physical KV blocks are all currently free; picks any
@@ -313,11 +385,20 @@ class OffloadEngine:
         block_manager = self.scheduler.block_manager
         pinned = self.cache._pinned
         picked = [c for c in allocator.expert_cell_list()
-                  if not any(s in pinned for s in allocator.cell_slots(c))][:n_cells]
+                  if not any(s in pinned for s in allocator.cell_slots(c))
+                  and not (hasattr(self.cache, "ensure_compact_slots") and
+                           c in self.dense_cells and len(self.dense_cells) == 1)
+                  and (c in getattr(self, "dense_cells", ()) or
+                       self.cache.num_slots > allocator.slots_per_cell or
+                       not hasattr(self, "dense_cells"))][:n_cells]
         removed_slots, new_blocks = [], []
         for c in picked:
             slots, blocks = allocator.to_kv(c)
-            self.cache.remove_slots(slots)             # evict residents + delist (reloadable cache)
+            if c in getattr(self, "dense_cells", ()):
+                torch.cuda.synchronize()
+                self._remove_dense_cell(c)
+            else:
+                self.cache.remove_slots(slots)         # evict residents + delist (reloadable cache)
             for b in blocks:
                 blk = block_manager.blocks[b]
                 blk.ref_count = 0; blk.hash = -1; blk.token_ids = []
@@ -355,7 +436,11 @@ class OffloadEngine:
         seg_keys = ("attention", "cpu_attention", "expert_compute", "miss_fetch", "prefetch_sync")
         for k in seg_keys:
             b[k] += segs.get(k, 0.0)
-        b["other"] += max(0.0, fwd - sum(segs.get(k, 0.0) for k in seg_keys))
+        mask = segs.get("protection_mask_sync", 0.0)
+        for name in ("protection_mask_sync", "protected_weight_acquire",
+                     "row_gather", "dense_mlp", "compact_mlp", "row_merge"):
+            b[name] = b.get(name, 0.0) + segs.get(name, 0.0)
+        b["other"] += max(0.0, fwd - mask - sum(segs.get(k, 0.0) for k in seg_keys))
 
     # ==================== cyclic mini-batch 流水线 ====================
     # 一个周期: prefill 打满 KV 聚一个 wave -> decode(边 decode 边把完成 seq 释放的 KV 变 expert
@@ -663,6 +748,9 @@ class OffloadEngine:
         first_tok, finish, submit, completions = {}, {}, {}, {}
         prefill_start = {}                              # seq -> time it FIRST entered a prefill step
         self.cache.swap_ins = 0
+        if hasattr(self, "dense_cells"):
+            dense_previous, compact_previous = self._mixed_previous
+            self._mixed_previous = dense_previous, compact_previous - self.cache.compressed_payload_bytes
         self.cache.compressed_payload_bytes = 0
         self.store.reset_stats()
         coverage = self.runtime.coverage = [] if measure_coverage else None
@@ -697,14 +785,15 @@ class OffloadEngine:
                     or list(arrival_offsets_s) != sorted(arrival_offsets_s)):
                 raise ValueError("supply one sorted, finite, nonnegative arrival offset per prompt")
             arrivals = arrival_offsets_s
-        pending = list(zip(arrivals, prompts, range(len(prompts))))   # (arrival, prompt, index), in order
+        from collections import deque
+        pending = deque(zip(arrivals, prompts, range(len(prompts))))
 
         torch.cuda.synchronize()
         start_time = time.perf_counter()
 
         def admit_due(now: float) -> None:              # add every request whose arrival has passed
             while pending and pending[0][0] <= now - start_time:
-                _, token_ids, idx = pending.pop(0)
+                _, token_ids, idx = pending.popleft()
                 # HETEROGENEOUS output lengths: per-request max_tokens when gen_lengths is given, else the
                 # shared homogeneous `params` (default -> byte-identical to the original homogeneous path).
                 seq_params = (params if gen_lengths is None
@@ -779,6 +868,8 @@ class OffloadEngine:
                 self._cyclic_control(is_prefill, now - start_time)   # 相位状态机 prefill<->decode
             if self.adaptive_on:
                 self._adaptive_control()                             # 连续双向自适应(每步按 KV 水位调边界)
+                if hasattr(self, "dense_cells"):
+                    self._rebalance_mixed()
             admit_due(now)                             # bring in any newly-arrived requests
             if now >= next_sample:                     # sample load ~every sample_interval seconds
                 kv_util, demand_util = self._sample_load(max_tokens)
