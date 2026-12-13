@@ -3,7 +3,14 @@
 import numpy as np
 
 
-def encode_tree(weights, max_bits=8, block_size=131072, iterations=24):
+def density_centers(values, leaves):
+    hist, edges = np.histogram(values, bins=512)
+    cumulative = np.cumsum(hist ** (1 / 3))
+    return np.interp((np.arange(leaves) + 0.5) / leaves * cumulative[-1],
+                     np.r_[0, cumulative], edges)
+
+
+def encode_tree(weights, max_bits=8, block_size=131072, iterations=24, *, density=False):
     """Return MSB-first packed planes and per-depth block codebooks."""
     weights = np.asarray(weights, dtype=np.float32).ravel()
     if (not weights.size or not np.isfinite(weights).all()
@@ -15,7 +22,7 @@ def encode_tree(weights, max_bits=8, block_size=131072, iterations=24):
     for start in range(0, weights.size, block_size):
         values = weights[start:start + block_size]
         # Quantile initialization keeps leaves near the observed distribution.
-        centers = np.quantile(values, (np.arange(leaves) + 0.5) / leaves)
+        centers = density_centers(values, leaves) if density else np.quantile(values, (np.arange(leaves) + 0.5) / leaves)
         for _ in range(iterations):
             ids = np.searchsorted((centers[:-1] + centers[1:]) / 2, values)
             counts = np.bincount(ids, minlength=leaves)

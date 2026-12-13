@@ -13,9 +13,9 @@ from ex0_tree_codebook import decode_tree, encode_tree
 from expert_compression_v4 import ExpertStore, main as replay_main, write_json
 
 
-def tree_projection(weight, level, path):
+def tree_projection(weight, level, path, density=False):
     if not path.exists():
-        planes, tables = encode_tree(weight.float().numpy(), block_size=BLOCK)
+        planes, tables = encode_tree(weight.float().numpy(), block_size=BLOCK, density=density)
         bf16 = [torch.from_numpy(t).bfloat16().view(torch.uint16).numpy() for t in tables]
         temp = path.with_suffix(".tmp.npz")
         np.savez(temp, *planes, *bf16)
@@ -31,6 +31,9 @@ def tree_projection(weight, level, path):
 def run(args):
     config = json.loads(args.config.read_text())
     case, mode = config["id"], config["encoding"]
+    if args.density:
+        assert mode == "bitplane" and args.out.name == "ex0.2-1"
+        config["initializer"] = "density512"
     result = args.out / f"{case}.json"
     reference = args.out / "reference.pt"
     if result.exists() and reference.is_file():
@@ -40,14 +43,14 @@ def run(args):
     flags = []
     if mode != "bf16":
         read_original = ExpertStore.read_expert
-        tree_cache = args.out / "tree_cache"
+        tree_cache = args.out / ("tree_cache_density" if args.density else "tree_cache")
         tree_cache.mkdir(exist_ok=True)
 
         @lru_cache(maxsize=6144)
         def read(store, layer, expert):
             weights = read_original(store, layer, expert)[:3]
             if mode == "bitplane":
-                revised = tuple(tree_projection(w, level, tree_cache / f"{layer}_{expert}_{i}.npz")
+                revised = tuple(tree_projection(w, level, tree_cache / f"{layer}_{expert}_{i}.npz", args.density)
                                 for i, (w, level) in enumerate(zip(weights, config["levels"])))
             else:
                 revised = tuple(projector(mode, w.cuda())(level).cpu().contiguous()
@@ -76,4 +79,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "workload", "config", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--density", action="store_true")
     run(parser.parse_args())
