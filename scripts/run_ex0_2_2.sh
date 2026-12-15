@@ -13,7 +13,7 @@ trap 'rc=$?; printf "%s exit=%s\n" "$(date -Is)" "$rc" >> "$out/status.log"' EXI
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 export CUDA_VISIBLE_DEVICES="${CUDA_VISIBLE_DEVICES:-0}"
 test -s "$out/reference.pt"
-sha256sum scripts/ex0_nested_quality.py scripts/ex0_prefix_tree.py "$workload" "$out/reference.pt" "$configs"/ex0_0{3,6,9}.json "$model"/model.safetensors.index.json >"$out/check.new"
+sha256sum scripts/ex0_quality.py scripts/ex0_nested_quality.py scripts/ex0_prefix_tree.py "$workload" "$out/reference.pt" "$configs"/ex0_0{3,6,9}.json "$model"/model.safetensors.index.json >"$out/check.new"
 if test -f "$out/check.sha"; then cmp "$out/check.new" "$out/check.sha"; fi
 mv "$out/check.new" "$out/check.sha"
 for i in 03 06 09; do

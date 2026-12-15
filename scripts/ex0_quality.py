@@ -13,27 +13,38 @@ from ex0_tree_codebook import decode_tree, encode_tree
 from expert_compression_v4 import ExpertStore, main as replay_main, write_json
 
 
-def tree_projection(weight, level, path, density=False):
+def tree_projection(weight, level, path, density=False, encoder=encode_tree, grouping=None):
     if not path.exists():
-        planes, tables = encode_tree(weight.float().numpy(), block_size=BLOCK, density=density)
+        values = weight.float().numpy()
+        extra = {}
+        if grouping:
+            values, scale = grouping.normalize(values)
+            extra["scale"] = scale.view(torch.uint16).numpy()
+        planes, tables = encoder(values, block_size=BLOCK, density=density)
         bf16 = [torch.from_numpy(t).bfloat16().view(torch.uint16).numpy() for t in tables]
         temp = path.with_suffix(".tmp.npz")
-        np.savez(temp, *planes, *bf16)
+        np.savez(temp, *planes, *bf16, **extra)
         temp.replace(path)
     with np.load(path, allow_pickle=False) as artifact:
         planes = [artifact[f"arr_{i}"] for i in range(level)]
         tables = [None] * (level - 1) + [
             torch.from_numpy(artifact[f"arr_{7+level}"]).view(torch.bfloat16).float().numpy()]
         decoded = decode_tree(planes, tables, weight.numel(), BLOCK, level)
+        if grouping:
+            scale = torch.from_numpy(artifact["scale"]).view(torch.bfloat16).float().numpy()
+            decoded = (decoded.reshape(-1, grouping.size) * scale).reshape(-1)
     return torch.from_numpy(decoded).reshape(weight.shape).bfloat16()
 
 
-def run(args):
+def run(args, *, encoder=encode_tree, initializer="density512", experiment="ex0.2-1", grouping=None):
     config = json.loads(args.config.read_text())
     case, mode = config["id"], config["encoding"]
     if args.density:
-        assert mode == "bitplane" and args.out.name == "ex0.2-1"
-        config["initializer"] = "density512"
+        if mode != "bitplane" or args.out.name != experiment:
+            raise ValueError("encoder and output directory must match the experiment")
+        config["initializer"] = initializer
+    if grouping:
+        config = grouping.config(config)
     result = args.out / f"{case}.json"
     reference = args.out / "reference.pt"
     if result.exists() and reference.is_file():
@@ -50,7 +61,7 @@ def run(args):
         def read(store, layer, expert):
             weights = read_original(store, layer, expert)[:3]
             if mode == "bitplane":
-                revised = tuple(tree_projection(w, level, tree_cache / f"{layer}_{expert}_{i}.npz", args.density)
+                revised = tuple(tree_projection(w, level, tree_cache / f"{layer}_{expert}_{i}.npz", args.density, encoder, grouping)
                                 for i, (w, level) in enumerate(zip(weights, config["levels"])))
             else:
                 revised = tuple(projector(mode, w.cuda())(level).cpu().contiguous()
@@ -59,11 +70,18 @@ def run(args):
 
         ExpertStore.read_expert = read
         flags.append("--compare-prefix")
+    original_argv = sys.argv
     sys.argv = [sys.argv[0], "replay", "--model", str(args.model), "--out", str(raw),
                 "--workload", str(args.workload), "--prefix-logits", str(reference),
                 "--arena-cells", "76", "--cap", "8", "--max-seqs", "16",
                 "--token-budget", "8192", "--chunked-prefill", "--summary-only", *flags]
-    replay_main()
+    try:
+        replay_main()
+    finally:
+        if mode != "bf16":
+            ExpertStore.read_expert = read_original
+            read.cache_clear()
+        sys.argv = original_argv
     scores = json.loads(raw.read_text())
     expected = sum(json.loads(args.workload.read_text())["gen_lengths"])
     if mode != "bf16" and scores["fixed_prefix"]["positions"] != expected:
@@ -75,9 +93,13 @@ def run(args):
     write_json(result, scores)
 
 
-if __name__ == "__main__":
+def main(**options):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("model", "workload", "config", "out"):
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--density", action="store_true")
-    run(parser.parse_args())
+    run(parser.parse_args(), **options)
+
+
+if __name__ == "__main__":
+    main()
