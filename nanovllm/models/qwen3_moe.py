@@ -16,16 +16,6 @@ import torch.nn.functional as F
 from nanovllm.layers.activation import SiluAndMul
 
 
-def cache_aware_topk(probabilities, resident, top_k, strength):
-    """Trade retained router probability mass for resident experts outside top-1."""
-    confidence, anchor = probabilities.max(dim=-1, keepdim=True)
-    bonus = strength * (1 - confidence) / top_k
-    scores = probabilities + bonus * resident
-    scores.scatter_(-1, anchor, float("inf"))
-    indices = scores.topk(top_k, dim=-1).indices
-    return probabilities.gather(-1, indices), indices
-
-
 class DenseExperts(nn.Module):
     """Reference backend: all experts resident.  Fused weights, loop over the experts actually
     hit this step (same control flow as OffloadedExperts, minus the streaming)."""
@@ -67,14 +57,7 @@ class Qwen3MoeSparseMoeBlock(nn.Module):
         # hidden_states: [T, H] (flat, no batch dim -- nano-vllm's flat token layout)
         logits = self.gate(hidden_states)                  # [T, num_experts]
         routing = F.softmax(logits, dim=-1, dtype=torch.float32)
-        resident = None
-        strength = getattr(self.experts, "cache_routing_strength", 0.0)
-        if strength:
-            resident = self.experts.routing_residency()
-        if resident is None or self.top_k == 1:
-            top_w, top_i = torch.topk(routing, self.top_k, dim=-1)
-        else:
-            top_w, top_i = cache_aware_topk(routing, resident, self.top_k, strength)
+        top_w, top_i = torch.topk(routing, self.top_k, dim=-1)
         if self.norm_topk_prob:
             top_w = top_w / top_w.sum(dim=-1, keepdim=True)
         top_w = top_w.to(hidden_states.dtype)

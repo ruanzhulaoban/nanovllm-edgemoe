@@ -56,7 +56,8 @@ class OffloadEngine:
                  unified_total_cells: int | None = None, cpu_kv_gib: float | None = None,
                  cpu_lane_min_ctx: int | None = None,
                  device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
-                 cache_routing_strength: float = 0.0) -> None:
+                 expert_payload_dir: str | None = None, compact_expert_residency: bool = False,
+                 rank_transfer: str | None = None, rank_threshold: float | None = None) -> None:
         """Expert pool: give `num_slots` (flat pool, the native knob) or `gpu_cache_experts`
         (per-layer cap → num_slots = cap * L).  `topk_per_layer` (decode budget) defaults to
         num_slots // L.  `chunked_prefill` (default OFF): when on, one step mixes decode + a prefill
@@ -102,8 +103,26 @@ class OffloadEngine:
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
             cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms,
-            cache_routing_strength=cache_routing_strength)
+            expert_payload_dir=expert_payload_dir)
         self.model.eval()
+        if compact_expert_residency:
+            if not self.unified_pager or self.cache.expert_payloads is None:
+                raise ValueError("compact expert residency requires encoded weights and unified paging")
+            if rank_transfer:
+                if rank_transfer not in ("whole", "incremental") or (
+                    rank_threshold is not None and not 0 < rank_threshold <= 1
+                ):
+                    raise ValueError("invalid rank transfer mode or threshold")
+                self.cache.rank_transfer = rank_transfer
+                self.cache.rank_threshold = rank_threshold
+                self.cache.rank_histogram = torch.zeros(101, dtype=torch.long, device=device)
+                self.cache.rank_rows = [0, 0]
+                self.cache.rank_compared_bytes = 0
+                self.cache.compact_slot_numel = self.cache.expert_payloads.configure_rank_blocks()
+            else:
+                self.cache.compact_slot_numel = self.cache.expert_payloads.configure_compact()
+        elif rank_transfer:
+            raise ValueError("rank blocks require compact expert residency")
         self.cfg = self.model.cfg
         self.dtype = dtype
         self.sampler = Sampler()
@@ -221,9 +240,14 @@ class OffloadEngine:
         H, I = cfg["hidden_size"], cfg["moe_intermediate_size"]
         gu_numel = 2 * I * H                       # gate_up per slot
         slot_numel = gu_numel + H * I             # + down  == 3*I*H  (9 MiB bf16)
+        compact = self.cache.compact_slot_numel
+        if compact:
+            slot_numel = compact
         block_numel = 2 * L * self.block_size * kvh * hd    # block-contiguous (24 MiB bf16)
         itemsize = self.dtype.itemsize
-        alloc = SuperCellAllocator(num_cells=1, slot_bytes=slot_numel * itemsize, block_bytes=block_numel * itemsize)
+        geometry = dict(max_cell_bytes=0, padded_blocks_per_cell=3) if compact else {}
+        alloc = SuperCellAllocator(num_cells=1, slot_bytes=slot_numel * itemsize,
+                                   block_bytes=block_numel * itemsize, **geometry)
         slots_per_cell, blocks_per_cell = alloc.slots_per_cell, alloc.blocks_per_cell
         cell_numel = alloc.cell_bytes // itemsize
         expert_cells = alloc.cells_for_slots(self.num_slots)              # ceil(num_slots/8)
@@ -234,7 +258,8 @@ class OffloadEngine:
         else:
             kv_cells = max(1, target_kv_blocks // blocks_per_cell)                    # floor to whole cells
             C = expert_cells + kv_cells
-        self.allocator = SuperCellAllocator(C, slot_numel * itemsize, block_numel * itemsize, expert_cells=expert_cells)
+        self.allocator = SuperCellAllocator(C, slot_numel * itemsize, block_numel * itemsize,
+                                            expert_cells=expert_cells, **geometry)
         self._init_expert_cells = expert_cells       # 构造时的边界(min-cap 地板);批次/config 间重置到此
         self.allocator.check_invariants()
 
@@ -247,9 +272,14 @@ class OffloadEngine:
         self._wire_kv_layers(lambda lid: self.kv_cache[:, 0, lid], lambda lid: self.kv_cache[:, 1, lid])
         # expert view: [C, spc, ...] — slot p at cell p//spc, row p%spc (dense in cell; tail padding
         # at cell end in padded mode).  Uniform strides per dim; the cache indexes via divmod.
-        gate_up = self.kv_arena.as_strided((C, slots_per_cell, 2 * I, H), (cell_numel, slot_numel, H, 1))
-        down = self.kv_arena.as_strided((C, slots_per_cell, H, I), (cell_numel, slot_numel, I, 1),
-                                        gu_numel)
+        if compact:
+            gate_up = self.kv_arena.as_strided((C, slots_per_cell, compact),
+                                                (cell_numel, slot_numel, 1))
+            down = gate_up
+        else:
+            gate_up = self.kv_arena.as_strided((C, slots_per_cell, 2 * I, H), (cell_numel, slot_numel, H, 1))
+            down = self.kv_arena.as_strided((C, slots_per_cell, H, I), (cell_numel, slot_numel, I, 1),
+                                            gu_numel)
         self.cache.attach_external_pool(gate_up, down, list(self.allocator.expert_slot_ids()),
                                         slots_per_cell=slots_per_cell)
         self.num_slots = self.cache.num_slots            # view length (physical id space)
@@ -257,6 +287,78 @@ class OffloadEngine:
               f"expert_cells={expert_cells} ({self.allocator.expert_slots} slots) | "
               f"kv_cells={kv_cells} ({self.allocator.kv_blocks} blocks)", flush=True)
         return self.allocator.kv_blocks
+
+    def configure_mixed_residency(self, dense_cells: int, *, unified_lookup: bool = False):
+        limit = self.allocator.expert_cells - int(not unified_lookup)
+        if not self.cache.compact_slot_numel or not 0 < dense_cells <= limit:
+            raise ValueError("mixed residency requires compact weights and both kinds of expert cells")
+        self.dense_cells = set()
+        self.mixed_trajectory = []
+        self._mixed_steps = 0
+        self._mixed_previous = (0, 0)
+        for cell in self.allocator.expert_cell_list()[-dense_cells:]:
+            self._make_dense_cell(cell)
+        if unified_lookup:
+            self.cache.ensure_compact_slots = self._ensure_compact_slots
+
+    def _ensure_compact_slots(self):
+        if self.cache.num_slots:
+            return
+        cell = max(self.dense_cells)
+        torch.cuda.synchronize()
+        self._remove_dense_cell(cell)
+        self.cache.add_free_slots(self.allocator.cell_slots(cell))
+        self.cache.topk_per_layer = (self.cache.num_slots if self.global_pool
+                                    else max(1, self.cache.num_slots // self.cfg["num_hidden_layers"]))
+
+    def _make_dense_cell(self, cell):
+        cache = self.cache
+        cache.remove_slots(self.allocator.cell_slots(cell))
+        cfg = self.cfg
+        h, i = cfg["hidden_size"], cfg["moe_intermediate_size"]
+        cell_numel = self.allocator.cell_bytes // self.dtype.itemsize
+        width = 3 * h * i
+        count = cell_numel // width
+        matrix = self.kv_arena.narrow(0, cell * cell_numel, count * width).view(count, width)
+        cache.dense_free.extend((cell, row[:2*h*i].view(2*i, h), row[2*h*i:].view(h, i))
+                                for row in matrix)
+        self.dense_cells.add(cell)
+
+    def _remove_dense_cell(self, cell):
+        cache = self.cache
+        cache.dense_free[:] = [slot for slot in cache.dense_free if slot[0] != cell]
+        for key in [key for key, slot in cache.dense_residents.items() if slot[0] == cell]:
+            del cache.dense_residents[key]
+        self.dense_cells.remove(cell)
+
+    def _rebalance_mixed(self):
+        self._mixed_steps += 1
+        cache = self.cache
+        dense = len(self.dense_cells)
+        compact = self.allocator.expert_cells - dense
+        if self._mixed_steps % 8 == 0:
+            previous_dense, previous_compact = self._mixed_previous
+            current = cache.dense_protection_bytes, cache.compressed_payload_bytes
+            self._mixed_previous = current
+            dense_pressure = (current[0] - previous_dense) / max(dense, 1)
+            compact_pressure = (current[1] - previous_compact) / max(compact, 1)
+            if compact > 1 and dense_pressure > 1.25 * compact_pressure:
+                cell = next((c for c in reversed(self.allocator.expert_cell_list())
+                             if c not in self.dense_cells and not any(
+                                 s in cache._pinned for s in self.allocator.cell_slots(c))), None)
+                if cell is not None:
+                    torch.cuda.synchronize()
+                    self._make_dense_cell(cell)
+            elif dense > 1 and compact_pressure > 1.25 * dense_pressure:
+                cell = max(self.dense_cells)
+                torch.cuda.synchronize()
+                self._remove_dense_cell(cell)
+                cache.add_free_slots(self.allocator.cell_slots(cell))
+            cache.topk_per_layer = (cache.num_slots if self.global_pool
+                                    else max(1, cache.num_slots // self.cfg["num_hidden_layers"]))
+        row = (self._mixed_steps, len(self.dense_cells),
+               self.allocator.expert_cells - len(self.dense_cells), self.allocator.kv_cells)
+        self.mixed_trajectory.append(row)
 
     def grow_cap(self, n_cells: int = 1) -> "tuple[list[int], list[int]]":
         """Flip up to `n_cells` FREE KV super-cells (ANYWHERE -- per-cell state, not just the top) into
@@ -298,11 +400,20 @@ class OffloadEngine:
         block_manager = self.scheduler.block_manager
         pinned = self.cache._pinned
         picked = [c for c in allocator.expert_cell_list()
-                  if not any(s in pinned for s in allocator.cell_slots(c))][:n_cells]
+                  if not any(s in pinned for s in allocator.cell_slots(c))
+                  and not (hasattr(self.cache, "ensure_compact_slots") and
+                           c in self.dense_cells and len(self.dense_cells) == 1)
+                  and (c in getattr(self, "dense_cells", ()) or
+                       self.cache.num_slots > allocator.slots_per_cell or
+                       not hasattr(self, "dense_cells"))][:n_cells]
         removed_slots, new_blocks = [], []
         for c in picked:
             slots, blocks = allocator.to_kv(c)
-            self.cache.remove_slots(slots)             # evict residents + delist (reloadable cache)
+            if c in getattr(self, "dense_cells", ()):
+                torch.cuda.synchronize()
+                self._remove_dense_cell(c)
+            else:
+                self.cache.remove_slots(slots)         # evict residents + delist (reloadable cache)
             for b in blocks:
                 blk = block_manager.blocks[b]
                 blk.ref_count = 0; blk.hash = -1; blk.token_ids = []
@@ -340,7 +451,11 @@ class OffloadEngine:
         seg_keys = ("attention", "cpu_attention", "expert_compute", "miss_fetch", "prefetch_sync")
         for k in seg_keys:
             b[k] += segs.get(k, 0.0)
-        b["other"] += max(0.0, fwd - sum(segs.get(k, 0.0) for k in seg_keys))
+        mask = segs.get("protection_mask_sync", 0.0)
+        for name in ("protection_mask_sync", "protected_weight_acquire",
+                     "row_gather", "dense_mlp", "compact_mlp", "row_merge"):
+            b[name] = b.get(name, 0.0) + segs.get(name, 0.0)
+        b["other"] += max(0.0, fwd - mask - sum(segs.get(k, 0.0) for k in seg_keys))
 
     # ==================== cyclic mini-batch 流水线 ====================
     # 一个周期: prefill 打满 KV 聚一个 wave -> decode(边 decode 边把完成 seq 释放的 KV 变 expert
@@ -626,7 +741,8 @@ class OffloadEngine:
     def run_batch(self, prompts: "list[list[int]]", max_tokens: int, measure_coverage: bool = False,
                   sample_interval: float = 1.0, rate: float | None = None, seed: int = 0,
                   step_log: bool = False, rate_schedule: "list[tuple[float, float]] | None" = None,
-                  on_step=None, controller=None, gen_lengths: "list[int] | None" = None) -> dict:
+                  on_step=None, controller=None, gen_lengths: "list[int] | None" = None,
+                  arrival_offsets_s: "list[float] | None" = None) -> dict:
         """Submit prompts and drive to completion, returning timings + a load timeseries.
 
         `rate` (requests/s) makes arrivals a Poisson process (exponential inter-arrival times); a
@@ -640,12 +756,17 @@ class OffloadEngine:
         `on_step(step_row, t_rel)` is called after every engine step with the live telemetry row (the
         controller's input); it fires regardless of step_log.
         """
+        import math
         import random
         from nanovllm.sampling_params import SamplingParams
         params = SamplingParams(max_tokens=max_tokens, ignore_eos=True)
         first_tok, finish, submit, completions = {}, {}, {}, {}
         prefill_start = {}                              # seq -> time it FIRST entered a prefill step
         self.cache.swap_ins = 0
+        if hasattr(self, "dense_cells"):
+            dense_previous, compact_previous = self._mixed_previous
+            self._mixed_previous = dense_previous, compact_previous - self.cache.compressed_payload_bytes
+        self.cache.compressed_payload_bytes = 0
         self.store.reset_stats()
         coverage = self.runtime.coverage = [] if measure_coverage else None
         prefill_s = decode_s = mixed_s = 0.0
@@ -672,20 +793,28 @@ class OffloadEngine:
                 clock += rng.expovariate(active_rate) if active_rate > 0 else 1e9
             elif rate:
                 clock += rng.expovariate(rate)          # exponential inter-arrival (Poisson process)
-        pending = list(zip(arrivals, prompts, range(len(prompts))))   # (arrival, prompt, index), in order
+        if arrival_offsets_s is not None:
+            if (rate is not None or rate_schedule is not None
+                    or len(arrival_offsets_s) != len(prompts)
+                    or any(not math.isfinite(t) or t < 0 for t in arrival_offsets_s)
+                    or list(arrival_offsets_s) != sorted(arrival_offsets_s)):
+                raise ValueError("supply one sorted, finite, nonnegative arrival offset per prompt")
+            arrivals = arrival_offsets_s
+        from collections import deque
+        pending = deque(zip(arrivals, prompts, range(len(prompts))))
 
         torch.cuda.synchronize()
         start_time = time.perf_counter()
 
         def admit_due(now: float) -> None:              # add every request whose arrival has passed
             while pending and pending[0][0] <= now - start_time:
-                _, token_ids, idx = pending.pop(0)
+                _, token_ids, idx = pending.popleft()
                 # HETEROGENEOUS output lengths: per-request max_tokens when gen_lengths is given, else the
                 # shared homogeneous `params` (default -> byte-identical to the original homogeneous path).
                 seq_params = (params if gen_lengths is None
                               else SamplingParams(max_tokens=int(gen_lengths[idx]), ignore_eos=True))
                 seq = Sequence(list(token_ids), seq_params)
-                submit[seq.seq_id] = now
+                submit[seq.seq_id] = now if arrival_offsets_s is None else start_time + arrivals[idx]
                 self.scheduler.add(seq)
 
         admit_due(start_time)                           # t=0 arrivals (all of them in burst mode)
@@ -754,6 +883,8 @@ class OffloadEngine:
                 self._cyclic_control(is_prefill, now - start_time)   # 相位状态机 prefill<->decode
             if self.adaptive_on:
                 self._adaptive_control()                             # 连续双向自适应(每步按 KV 水位调边界)
+                if hasattr(self, "dense_cells"):
+                    self._rebalance_mixed()
             admit_due(now)                             # bring in any newly-arrived requests
             if now >= next_sample:                     # sample load ~every sample_interval seconds
                 kv_util, demand_util = self._sample_load(max_tokens)
@@ -779,6 +910,9 @@ class OffloadEngine:
             "decode_tp": decode_tokens / (decode_s + mixed_s) if (decode_s + mixed_s) > 0 else 0.0,
             "e2e_tp": decode_tokens / makespan if makespan > 0 else 0.0,      # end-to-end tokens/s
             "swaps": self.cache.swap_ins, "disk_misses": self.store.disk_misses,
+            "expert_payload_bytes": (self.cache.compressed_payload_bytes
+                                     if self.cache.expert_payloads is not None
+                                     else self.cache.swap_ins * self.store.bytes_per_expert()),
             "makespan": makespan,
             "num_blocks": self.num_kvcache_blocks,
             "coverage": (sum(coverage) / len(coverage)) if coverage else None,

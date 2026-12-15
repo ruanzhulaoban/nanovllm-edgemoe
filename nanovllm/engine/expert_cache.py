@@ -143,6 +143,18 @@ class ExpertCacheManager:
         self.hits: int = 0        # admit() calls that found the expert already resident
         self.misses: int = 0      # admit() calls that had to load the expert
         self.swap_ins: int = 0    # CPU->GPU weight loads issued (== misses in backed mode)
+        self.expert_payloads = None
+        self.compact_slot_numel = 0
+        self.protect_route_ratio = None
+        self.protected_rows = 0
+        self.routed_rows = 0
+        self.dense_protection_bytes = 0
+        self.dense_protection_loads = 0
+        self.dense_protection_scratch = None
+        self.dense_residents = OrderedDict()
+        self.dense_free = []
+        self.dense_protection_hits = 0
+        self.compressed_payload_bytes = 0
         self.evictions: int = 0   # residents dropped to make room
 
         # -- optional swap-stream fetch timing (diagnostic; off by default) ----------------------
@@ -223,9 +235,6 @@ class ExpertCacheManager:
         """Is ``(layer_id, expert_id)`` currently resident in a slot?"""
         return (layer_id, expert_id) in self._key_slot
 
-    def resident_expert_ids(self, layer_id: int) -> set[int]:
-        return {self._slot_key[slot][1] for slot in self._layer_slots.get(layer_id, ())}
-
     def slot_of(self, layer_id: int, expert_id: int) -> int:
         """Slot holding ``(layer_id, expert_id)``.  KeyError if not resident."""
         return self._key_slot[(layer_id, expert_id)]
@@ -280,6 +289,9 @@ class ExpertCacheManager:
         """
         key = (layer_id, expert_id)
         slot = self._key_slot.get(key)
+        trace = getattr(self, "admit_trace", None)
+        if trace is not None:
+            trace.append((layer_id, expert_id, slot is not None))
         if slot is not None:                       # ---- hit
             self.hits += 1
             self.touch(layer_id, expert_id)
@@ -445,16 +457,27 @@ class ExpertCacheManager:
         then dequant into the bf16 slot with the fused kernel.  Per-stream staging avoids cross-stream
         clobber; within one stream all ops are ordered so a dequant always finishes before the next load
         on that stream overwrites the staging."""
-        gate, up, down, scale = self.store.read_expert(layer_id, expert_id)
         gate_up, down_pool = self._slot_views(slot)
-        inter = gate.shape[0]
+        if getattr(self, "rank_transfer", None):
+            # The current stream orders both DMA and all readers when a slot is reused.
+            self.compressed_payload_bytes += self.expert_payloads.copy_rank_block(
+                layer_id, expert_id, gate_up)
+            return
         stream_index = self._stream_idx(layer_id)
         stream_ctx = torch.cuda.stream(self.streams[stream_index]) if self.streams else _nullctx()
         timing = self.time_swaps and self.streams
+        payloads = self.expert_payloads
+        if payloads is None:
+            gate, up, down, scale = self.store.read_expert(layer_id, expert_id)
+            inter = gate.shape[0]
         with stream_ctx:
             if timing:                                               # bracket this load's swap-stream work
                 start_event = torch.cuda.Event(enable_timing=True); start_event.record()
-            if scale is None:                                          # ---- bf16
+            if self.compact_slot_numel:
+                self.compressed_payload_bytes += payloads.copy_compact(layer_id, expert_id, gate_up)
+            elif payloads is not None:
+                self.compressed_payload_bytes += payloads.copy_into(layer_id, expert_id, gate_up, down_pool)
+            elif scale is None:                                        # ---- bf16
                 gate_up[:inter].copy_(gate, non_blocking=True)
                 gate_up[inter:].copy_(up, non_blocking=True)
                 down_pool.copy_(down, non_blocking=True)
@@ -609,6 +632,35 @@ class ExpertCacheManager:
         self.num_slots -= len(slot_ids)               # usable pool shrank
         if hasattr(self, "_base_free_ids"):
             self._base_free_ids = [s for s in self._base_free_ids if s not in sset]
+
+    def protected_weights(self, layer: int, expert: int):
+        key = layer, expert
+        resident = self.dense_residents.pop(key, None)
+        if resident is not None:
+            self.dense_residents[key] = resident
+            self.dense_protection_hits += 1
+            return resident[1], resident[2]
+        gate, up, down, scale = self.store.read_expert(layer, expert)
+        if scale is not None:
+            raise RuntimeError("routing protection requires BF16 source weights")
+        if self.dense_free or self.dense_residents:
+            resident = (self.dense_free.pop() if self.dense_free
+                        else self.dense_residents.popitem(last=False)[1])
+            self.dense_residents[key] = resident
+            _, fused, dense = resident
+        else:
+            if self.dense_protection_scratch is None:
+                self.dense_protection_scratch = (
+                    torch.empty_like(gate, device=self.device).repeat(2, 1),
+                    torch.empty_like(down, device=self.device),
+                )
+            fused, dense = self.dense_protection_scratch
+        a, b = fused.chunk(2)
+        for dst, src in zip((a, b, dense), (gate, up, down)):
+            dst.copy_(src, non_blocking=True)
+            self.dense_protection_bytes += src.numel() * src.element_size()
+        self.dense_protection_loads += 1
+        return fused, dense
 
     def flush(self) -> None:
         """Evict every (unpinned) resident, returning the pool to all-free.  Raises if any pinned."""

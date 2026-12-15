@@ -33,7 +33,8 @@ def _lcm(a: int, b: int) -> int:
 
 class SuperCellAllocator:
     def __init__(self, num_cells: int, slot_bytes: int, block_bytes: int, expert_cells: int = 0,
-                 max_cell_bytes: int = 512 * (1 << 20)) -> None:
+                 max_cell_bytes: int = 512 * (1 << 20),
+                 padded_blocks_per_cell: int = 1) -> None:
         if num_cells < 1:
             raise ValueError(f"num_cells must be >= 1, got {num_cells}")
         self.slot_bytes = slot_bytes          # exact content bytes per expert slot
@@ -48,8 +49,8 @@ class SuperCellAllocator:
             # KV-EXACT mode: cell = one KV block (KV strides stay flash-compatible); the cell
             # holds floor(block/slot) expert slots + a dead tail.  Needed when LCM explodes
             # (deepseek-16b: slot 16.5 MiB vs block 56 MiB share no factors -> LCM 1.8 GiB).
-            self.blocks_per_cell = 1
-            self.slots_per_cell = max(1, block_bytes // slot_bytes)
+            self.blocks_per_cell = padded_blocks_per_cell
+            self.slots_per_cell = max(1, block_bytes * padded_blocks_per_cell // slot_bytes)
             self.padded = True
         self.cell_bytes = self.blocks_per_cell * block_bytes     # KV 侧永远精确
         # expert slot addressing: slot p -> cell p//spc, slot row p%spc, address
