@@ -22,7 +22,7 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
                           gpu_cache_experts: int | None = None, num_slots: int | None = None,
                           topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
                           disk_latency_ms: float = 0.0, quant: str | None = None,
-                          layer_offset: int = 0, expert_payload_dir=None):
+                          layer_offset: int = 0, expert_payload_dir=None, defer_pool=False):
     """Build (runtime, store, cache) for a pure-GPU expert-offload run.
 
     Pool sizing: give EITHER `num_slots` (the flat pool size, the native knob) OR `gpu_cache_experts`
@@ -46,7 +46,7 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
     cache = ExpertCacheManager(
         num_slots=num_slots, num_layers=num_layers, num_experts=num_experts,
         policy=EvictionPolicy.ALL_LAYER_TOPK, topk_per_layer=topk_per_layer,
-        hidden=hidden, moe_inter=moe_inter, dtype=dtype, device=torch.device(device), store=store)
+        hidden=hidden, moe_inter=moe_inter, dtype=dtype, device=torch.device(device), store=store, defer_pool=defer_pool)
     if expert_payload_dir is None:
         store.init_ram_tier()
     else:
@@ -63,7 +63,7 @@ def build_offload_runtime(model_path: str, cfg: dict, dtype: torch.dtype, device
 def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = torch.bfloat16,
                    gpu_cache_experts: int = 32, num_slots: int | None = None,
                    topk_per_layer: int | None = None, cpu_mem_limit_gib: float | None = None,
-                   disk_latency_ms: float = 0.0, quant: str | None = None, expert_payload_dir=None):
+                   disk_latency_ms: float = 0.0, quant: str | None = None, expert_payload_dir=None, defer_pool=False):
     """Return (model, runtime, store, cache).  `model` is on `device` with base weights loaded and
     every layer's mlp.experts = OffloadedExperts (param-less, streamed from the store).  Pool size:
     give `num_slots` (flat pool) or `gpu_cache_experts` (per-layer cap → num_slots = cap * L)."""
@@ -78,7 +78,7 @@ def load_qwen3_moe(model_path: str, device: str = "cuda", dtype: torch.dtype = t
         model_path, cfg, dtype, device, gpu_cache_experts=(None if num_slots is not None else gpu_cache_experts),
         num_slots=num_slots, topk_per_layer=topk_per_layer,
         cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant,
-        expert_payload_dir=expert_payload_dir)
+        expert_payload_dir=expert_payload_dir, defer_pool=defer_pool)
 
     # 1) build the model skeleton on META (no memory); experts are a param-less placeholder.
     class _Stub(nn.Module):

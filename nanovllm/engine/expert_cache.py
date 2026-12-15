@@ -109,6 +109,7 @@ class ExpertCacheManager:
         store: "object | None" = None,
         use_stream: bool = True,
         num_streams: int = 4,
+        defer_pool: bool = False,
     ) -> None:
         if num_slots < 1:
             raise ValueError(f"num_slots must be >= 1, got {num_slots}")
@@ -196,8 +197,10 @@ class ExpertCacheManager:
             if hidden is None or moe_inter is None or dtype is None or store is None:
                 raise ValueError("backed mode needs hidden, moe_inter, dtype, and store")
             # fused gate+up pool [num_slots, 2*moe_inter, hidden]; down pool [num_slots, hidden, moe_inter]
-            self._gate_up = torch.empty(num_slots, 2 * moe_inter, hidden, dtype=dtype, device=self.device)
-            self._down = torch.empty(num_slots, hidden, moe_inter, dtype=dtype, device=self.device)
+            # A fixed compact arena supplies its own tensors before the first step.
+            if not defer_pool:
+                self._gate_up = torch.empty(num_slots, 2 * moe_inter, hidden, dtype=dtype, device=self.device)
+                self._down = torch.empty(num_slots, hidden, moe_inter, dtype=dtype, device=self.device)
             if use_stream:
                 self.streams = [torch.cuda.Stream(device=self.device) for _ in range(self.num_streams)]
             num_staging_buffers = max(1, len(self.streams))
@@ -575,6 +578,22 @@ class ExpertCacheManager:
             self.window_layers = window_layers
 
     # ------------------------------------------------------------------ unified-pager (shared arena)
+    def configure_compact(self, rank_transfer=None, rank_threshold=None):
+        """Select packed expert or rank-block storage before binding the arena."""
+        if rank_transfer:
+            if rank_transfer not in ("whole", "incremental") or (
+                rank_threshold is not None and not 0 < rank_threshold <= 1
+            ):
+                raise ValueError("invalid rank transfer mode or threshold")
+            self.rank_transfer = rank_transfer
+            self.rank_threshold = rank_threshold
+            self.rank_histogram = torch.zeros(101, dtype=torch.long, device=self.device)
+            self.rank_rows = [0, 0]
+            self.rank_compared_bytes = 0
+            self.compact_slot_numel = self.expert_payloads.configure_rank_blocks()
+        else:
+            self.compact_slot_numel = self.expert_payloads.configure_compact()
+
     def attach_external_pool(self, gate_up: "torch.Tensor", down: "torch.Tensor",
                              free_slot_ids: "list[int]", slots_per_cell: int | None = None) -> None:
         """Unified-pager mode: replace the self-owned weight pool with external VIEWS into the shared

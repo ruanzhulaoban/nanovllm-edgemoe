@@ -99,36 +99,28 @@ class OffloadEngine:
         self._bd = None
         self._switch_ms = 0.0                              # grow_cap/shrink_cap 的累计 CPU 延迟(手动移动边界)
         self._cap_peak_cells = 0                           # expert_cells 运行峰值
+        if compact_expert_residency and (not self.unified_pager or expert_payload_dir is None):
+            raise ValueError("compact expert residency requires encoded weights and unified paging")
+        if rank_transfer and not compact_expert_residency:
+            raise ValueError("rank blocks require compact expert residency")
+        if rank_threshold is not None and not rank_transfer:
+            raise ValueError("rank threshold requires rank transfer")
+        fixed_arena = self.unified_pager and self.unified_total_cells is not None
+        pool_options = {"defer_pool": True} if fixed_arena and compact_expert_residency else {}
         self.model, self.runtime, self.store, self.cache = load_moe_model(
             model_path, device=device, dtype=dtype, gpu_cache_experts=gpu_cache_experts,
             num_slots=num_slots, topk_per_layer=topk_per_layer, quant=quant,
             cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms,
-            expert_payload_dir=expert_payload_dir)
+            expert_payload_dir=expert_payload_dir, **pool_options)
         self.model.eval()
         if compact_expert_residency:
-            if not self.unified_pager or self.cache.expert_payloads is None:
-                raise ValueError("compact expert residency requires encoded weights and unified paging")
-            if rank_transfer:
-                if rank_transfer not in ("whole", "incremental") or (
-                    rank_threshold is not None and not 0 < rank_threshold <= 1
-                ):
-                    raise ValueError("invalid rank transfer mode or threshold")
-                self.cache.rank_transfer = rank_transfer
-                self.cache.rank_threshold = rank_threshold
-                self.cache.rank_histogram = torch.zeros(101, dtype=torch.long, device=device)
-                self.cache.rank_rows = [0, 0]
-                self.cache.rank_compared_bytes = 0
-                self.cache.compact_slot_numel = self.cache.expert_payloads.configure_rank_blocks()
-            else:
-                self.cache.compact_slot_numel = self.cache.expert_payloads.configure_compact()
-        elif rank_transfer:
-            raise ValueError("rank blocks require compact expert residency")
+            self.cache.configure_compact(rank_transfer, rank_threshold)
         self.cfg = self.model.cfg
         self.dtype = dtype
         self.sampler = Sampler()
         self.num_slots = self.cache.num_slots            # flat expert pool size (the cap↔KV knob)
 
-        num_blocks = self._num_kv_blocks(gpu_memory_utilization, kv_mem_gib)
+        num_blocks = 0 if fixed_arena else self._num_kv_blocks(gpu_memory_utilization, kv_mem_gib)
         if self.unified_pager:
             num_blocks = self._alloc_shared_arena(num_blocks)   # arena carves both pools; returns KV blocks
         else:
