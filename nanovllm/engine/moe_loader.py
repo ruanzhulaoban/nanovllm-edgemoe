@@ -12,7 +12,8 @@ import os
 import torch
 from safetensors import safe_open
 
-from nanovllm.engine.qwen3_moe_loader import build_offload_runtime, load_qwen3_moe
+from nanovllm.engine.offload_runtime import ExpertPlaceholder, build_offload_runtime
+from nanovllm.engine.qwen3_moe_loader import load_qwen3_moe
 
 
 def _load_deepseek(model_path: str, device, dtype, gpu_cache_experts, num_slots, topk_per_layer,
@@ -32,12 +33,8 @@ def _load_deepseek(model_path: str, device, dtype, gpu_cache_experts, num_slots,
         cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant,
         layer_offset=first_dense)
 
-    class _Stub(torch.nn.Module):
-        def forward(self, hidden, top_k_index, top_k_weights):
-            return hidden
-
     with torch.device("meta"):
-        model = DeepseekMoeForCausalLM(cfg, experts_factory=lambda: _Stub())
+        model = DeepseekMoeForCausalLM(cfg, experts_factory=ExpertPlaceholder)
     for layer in range(first_dense, cfg["num_hidden_layers"]):
         model.model.layers[layer].mlp.experts = OffloadedExperts(
             runtime, layer - first_dense, cfg["num_experts"], cfg["hidden_size"],
@@ -105,12 +102,8 @@ def _load_instella(model_path: str, device, dtype, gpu_cache_experts, num_slots,
         cpu_mem_limit_gib=cpu_mem_limit_gib, disk_latency_ms=disk_latency_ms, quant=quant,
         layer_offset=first_dense)
 
-    class _Stub(torch.nn.Module):
-        def forward(self, hidden, top_k_index, top_k_weights):
-            return hidden
-
     with torch.device("meta"):
-        model = InstellaMoEForCausalLM(cfg, experts_factory=lambda: _Stub())
+        model = InstellaMoEForCausalLM(cfg, experts_factory=ExpertPlaceholder)
     for layer in range(first_dense, cfg["num_hidden_layers"]):
         model.model.layers[layer].mlp.experts = OffloadedExperts(
             runtime, layer - first_dense, cfg["num_experts"], cfg["hidden_size"],
